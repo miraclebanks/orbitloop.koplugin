@@ -37,11 +37,20 @@ local md5 = require("ffi/sha2").md5
 local _ = require("gettext")
 local T = require("ffi/util").template
 
-local PLUGIN_VERSION = "orbitloop-1.0.0" -- keep in step with _meta.lua
+local PLUGIN_VERSION = "orbitloop-1.1.0" -- keep in step with _meta.lua
 local SETTINGS_FILE = "orbitloop.lua"
 local MATCH_BATCH = 500
 local MANIFEST_PAGE = 100
 local MAX_SCAN_DEPTH = 12
+local EVENT_GAP = 300 -- wake / Wi-Fi triggers loop at most once per 5 minutes
+local OFFLINE_RETRY = 900 -- a scheduled loop that found no Wi-Fi tries again in 15 minutes
+local INTERVALS = {
+    { 3600, _("Every hour") },
+    { 6 * 3600, _("Every 6 hours") },
+    { 12 * 3600, _("Every 12 hours") },
+    { 24 * 3600, _("Once a day") },
+    { 7 * 24 * 3600, _("Once a week") },
+}
 
 local OrbitLoop = WidgetContainer:extend{
     name = "orbitloop",
@@ -153,12 +162,101 @@ function OrbitLoop:init()
     if self.s.ask_before_upload == nil then self.s.ask_before_upload = true end
     if self.ui and self.ui.menu then self.ui.menu:registerToMainMenu(self) end
 
-    if self.s.sync_on_start and not self.started_once then
+    OrbitLoop._instance = self
+    if not OrbitLoop.started_once then
         OrbitLoop.started_once = true
-        UIManager:scheduleIn(15, function()
-            if NetworkMgr:isOnline() then self:syncNow(true) end
-        end)
+        if self.s.sync_on_start then
+            UIManager:scheduleIn(15, function() self:autoLoop("start") end)
+        end
     end
+    self:scheduleNext()
+end
+
+function OrbitLoop:onCloseWidget()
+    if OrbitLoop._instance == self then OrbitLoop._instance = nil end
+end
+
+----------------------------------------------------------------------------------------------
+-- Automatic loops
+----------------------------------------------------------------------------------------------
+
+-- reason: "start", "wake", "wifi" or "schedule". Runs only when Wi-Fi is already on.
+function OrbitLoop:autoLoop(reason)
+    if self.syncing or not self:credentials() then return false end
+    local now = os.time()
+    local last = self.s.last_sync or 0
+    if reason == "schedule" then
+        if not self.s.sync_interval or now - last < self.s.sync_interval then return false end
+    elseif reason ~= "start" and now - last < EVENT_GAP then
+        return false
+    end
+    if not NetworkMgr:isOnline() then return false end
+    self:syncNow(true)
+    return true
+end
+
+-- One timer for the whole app, even though KOReader makes a new plugin instance whenever it
+-- switches between the file browser and a book.
+function OrbitLoop:scheduleNext()
+    if OrbitLoop._timer then
+        UIManager:unschedule(OrbitLoop._timer)
+        OrbitLoop._timer = nil
+    end
+    local interval = self.s.sync_interval
+    if not interval then return end
+    local wait = (self.s.last_sync or 0) + interval - os.time()
+    if wait < 60 then wait = 60 end
+    OrbitLoop._timer = function()
+        OrbitLoop._timer = nil
+        local inst = OrbitLoop._instance or self
+        if not inst:autoLoop("schedule") and not inst.syncing then
+            -- due but offline (or busy): look again soon instead of waiting a whole interval
+            if inst.s.sync_interval and os.time() - (inst.s.last_sync or 0) >= inst.s.sync_interval then
+                OrbitLoop._timer = function() OrbitLoop._timer = nil; inst:scheduleNext() end
+                UIManager:scheduleIn(OFFLINE_RETRY, OrbitLoop._timer)
+                return
+            end
+            inst:scheduleNext()
+        end
+    end
+    UIManager:scheduleIn(wait, OrbitLoop._timer)
+end
+
+function OrbitLoop:onResume()
+    -- Timers don't run while the device sleeps, so catch up on a missed scheduled loop too.
+    UIManager:scheduleIn(10, function()
+        if self.s.sync_on_wake and self:autoLoop("wake") then return end
+        if self.s.sync_interval then self:autoLoop("schedule") end
+    end)
+end
+
+function OrbitLoop:onNetworkConnected()
+    UIManager:scheduleIn(5, function()
+        if self.s.sync_on_wifi and self:autoLoop("wifi") then return end
+        if self.s.sync_interval then self:autoLoop("schedule") end
+    end)
+end
+
+function OrbitLoop:progress(text)
+    if self.quiet then return true end
+    return Trapper:info(text)
+end
+
+function OrbitLoop:lastLoopText()
+    local last = self.s.last_sync
+    if not last then return _("never") end
+    local ago = os.time() - last
+    if ago < 90 then return _("just now") end
+    if ago < 3600 then return T(_("%1 min ago"), math.floor(ago / 60)) end
+    if ago < 48 * 3600 then return T(_("%1 h ago"), math.floor(ago / 3600)) end
+    return T(_("%1 days ago"), math.floor(ago / 86400))
+end
+
+function OrbitLoop:intervalText()
+    for _i, it in ipairs(INTERVALS) do
+        if it[1] == self.s.sync_interval then return it[2] end
+    end
+    return _("Off")
 end
 
 function OrbitLoop:save()
@@ -386,7 +484,7 @@ function OrbitLoop:pull(local_hashes, report)
                 if hash and local_hashes[hash] then
                     report.already_here = report.already_here + 1
                 else
-                    if Trapper:info(T(_("Bringing a book into KOReader…\n\n%1"), item.title or "")) == false then
+                    if self:progress(T(_("Bringing a book into KOReader…\n\n%1"), item.title or "")) == false then
                         return nil, "cancelled"
                     end
                     local rel = safeRelativePath(not isNull(file.devicePath) and file.devicePath or
@@ -490,7 +588,7 @@ function OrbitLoop:push(local_files, report)
     end
     if #hashes == 0 then return true end
 
-    if Trapper:info(_("Checking which books BookOrbit already has…")) == false then return nil, "cancelled" end
+    if self:progress(_("Checking which books BookOrbit already has…")) == false then return nil, "cancelled" end
     local matched, err = self:serverMatches(hashes)
     if not matched then return nil, err end
 
@@ -506,7 +604,7 @@ function OrbitLoop:push(local_files, report)
 
     local to_upload = {}
     for i, f in ipairs(candidates) do
-        if Trapper:info(T(_("Looking for duplicates… %1 / %2"), i, #candidates)) == false then return nil, "cancelled" end
+        if self:progress(T(_("Looking for duplicates… %1 / %2"), i, #candidates)) == false then return nil, "cancelled" end
         local dup, server_title = self:titleOnServer(f.name)
         if dup then
             table.insert(report.possible_dupes, T("%1  →  %2", f.name, server_title))
@@ -516,7 +614,12 @@ function OrbitLoop:push(local_files, report)
     end
     if #to_upload == 0 then return true end
 
-    if self.s.ask_before_upload and not report.automatic then
+    if self.s.ask_before_upload and report.automatic then
+        -- Never pop a question on its own; the books wait for the next "Loop now".
+        report.upload_declined = #to_upload
+        return true
+    end
+    if self.s.ask_before_upload then
         local lines = {}
         for i = 1, math.min(#to_upload, 12) do table.insert(lines, "• " .. to_upload[i].name) end
         if #to_upload > 12 then table.insert(lines, T(_("…and %1 more"), #to_upload - 12)) end
@@ -529,7 +632,7 @@ function OrbitLoop:push(local_files, report)
     end
 
     for i, f in ipairs(to_upload) do
-        if Trapper:info(T(_("Uploading to BookOrbit… %1 / %2\n\n%3"), i, #to_upload, f.name)) == false then
+        if self:progress(T(_("Uploading to BookOrbit… %1 / %2\n\n%3"), i, #to_upload, f.name)) == false then
             return nil, "cancelled"
         end
         local ok, uerr = self:uploadOne(f)
@@ -561,17 +664,18 @@ function OrbitLoop:syncNow(automatic)
     if self.syncing then return end
     NetworkMgr:runWhenOnline(function()
         self.syncing = true
+        self.quiet = automatic and true or false
         Trapper:wrap(function()
             local report = {
                 automatic = automatic, downloaded = 0, already_here = 0, uploaded = 0, already_there = 0,
                 possible_dupes = {}, errors = {},
             }
             local ok, err = pcall(function()
-                if Trapper:info(_("Scanning your KOReader library…")) == false then error("cancelled") end
+                if self:progress(_("Scanning your KOReader library…")) == false then error("cancelled") end
                 local files = self:scanLocal()
                 local local_hashes = {}
                 for i, f in ipairs(files) do
-                    if i % 25 == 0 and Trapper:info(T(_("Fingerprinting books… %1 / %2"), i, #files)) == false then
+                    if i % 25 == 0 and self:progress(T(_("Fingerprinting books… %1 / %2"), i, #files)) == false then
                         error("cancelled")
                     end
                     f.hash = self:hashOf(f)
@@ -585,9 +689,12 @@ function OrbitLoop:syncNow(automatic)
                 local pushed, uerr = self:push(files, report)
                 if not pushed then error(uerr) end
             end)
+            if ok then self.s.last_sync = os.time() end
             self:save()
             Trapper:reset()
             self.syncing = false
+            self.quiet = false
+            self:scheduleNext()
 
             local FileManager = require("apps/filemanager/filemanager")
             if report.downloaded > 0 and FileManager.instance then FileManager.instance:onRefresh() end
@@ -597,7 +704,10 @@ function OrbitLoop:syncNow(automatic)
                 if msg == "cancelled" then return end
                 table.insert(report.errors, 1, msg)
             end
-            if automatic and #report.errors == 0 and report.downloaded == 0 and report.uploaded == 0 then return end
+            if automatic and #report.errors == 0 and report.downloaded == 0 and report.uploaded == 0
+                    and not report.upload_declined then
+                return
+            end
             UIManager:show(InfoMessage:new{ text = self:reportText(report) })
         end)
     end)
@@ -615,7 +725,9 @@ function OrbitLoop:reportText(r)
     else
         table.insert(lines, T(_("Into BookOrbit: %1"), r.uploaded))
         if r.already_there > 0 then table.insert(lines, T(_("Already in BookOrbit: %1"), r.already_there)) end
-        if r.upload_declined then table.insert(lines, T(_("Waiting to upload: %1"), r.upload_declined)) end
+        if r.upload_declined then
+            table.insert(lines, T(_("Waiting to go to BookOrbit: %1 (tap Loop now to review)"), r.upload_declined))
+        end
     end
     if #r.possible_dupes > 0 then
         table.insert(lines, "")
@@ -718,6 +830,53 @@ function OrbitLoop:chooseFromServer(section, title, extra_buttons, on_pick)
         dialog = ButtonDialog:new{ title = title, buttons = buttons }
         UIManager:show(dialog)
     end)
+end
+
+function OrbitLoop:autoMenu()
+    local items = {
+        {
+            text_func = function() return T(_("Last loop: %1"), self:lastLoopText()) end,
+            enabled_func = function() return false end,
+            separator = true,
+        },
+        {
+            text = _("When KOReader starts"),
+            checked_func = function() return self.s.sync_on_start == true end,
+            callback = function() self.s.sync_on_start = not self.s.sync_on_start or nil; self:save() end,
+        },
+        {
+            text = _("When the device wakes up"),
+            checked_func = function() return self.s.sync_on_wake == true end,
+            callback = function() self.s.sync_on_wake = not self.s.sync_on_wake or nil; self:save() end,
+        },
+        {
+            text = _("When Wi-Fi connects"),
+            checked_func = function() return self.s.sync_on_wifi == true end,
+            callback = function() self.s.sync_on_wifi = not self.s.sync_on_wifi or nil; self:save() end,
+            separator = true,
+        },
+        {
+            text = _("On a schedule: off"),
+            radio = true,
+            checked_func = function() return self.s.sync_interval == nil end,
+            callback = function() self.s.sync_interval = nil; self:save(); self:scheduleNext() end,
+        },
+    }
+    for _i, it in ipairs(INTERVALS) do
+        local secs, label = it[1], it[2]
+        table.insert(items, {
+            text = label,
+            radio = true,
+            checked_func = function() return self.s.sync_interval == secs end,
+            callback = function() self.s.sync_interval = secs; self:save(); self:scheduleNext() end,
+        })
+    end
+    items[#items].separator = true
+    table.insert(items, {
+        text = _("Automatic loops only run when Wi-Fi is already on. They never ask questions: books waiting to go to BookOrbit are listed, and go up the next time you tap Loop now (or right away if \"Ask before uploading\" is off)."),
+        enabled_func = function() return false end,
+    })
+    return items
 end
 
 function OrbitLoop:addToMainMenu(menu_items)
@@ -838,10 +997,17 @@ function OrbitLoop:addToMainMenu(menu_items)
                 checked_func = function() return self.s.ask_before_upload end,
                 callback = function() self.s.ask_before_upload = not self.s.ask_before_upload; self:save() end,
             },
+
             {
-                text = _("Loop when KOReader starts (if Wi-Fi is on)"),
-                checked_func = function() return self.s.sync_on_start == true end,
-                callback = function() self.s.sync_on_start = not self.s.sync_on_start; self:save() end,
+                text_func = function()
+                    local on = {}
+                    if self.s.sync_on_start then table.insert(on, _("start")) end
+                    if self.s.sync_on_wake then table.insert(on, _("wake")) end
+                    if self.s.sync_on_wifi then table.insert(on, _("Wi-Fi")) end
+                    if self.s.sync_interval then table.insert(on, self:intervalText():lower()) end
+                    return T(_("Automatic loop: %1"), #on > 0 and table.concat(on, ", ") or _("off"))
+                end,
+                sub_item_table_func = function() return self:autoMenu() end,
             },
             {
                 text = _("Forget upload history"),

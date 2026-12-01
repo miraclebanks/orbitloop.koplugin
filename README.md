@@ -27,7 +27,24 @@ Open **Tools → OrbitLoop**:
 4. **Into KOReader from:** the collection that loops into KOReader (for example "On my Boox"). "Whole library" works too, but brings over everything.
 5. Tap **Loop now**.
 
-Optional: KOReader library folders (default: KOReader's home folder), download folder (default: `BookOrbit` inside the home folder), file types (default: `epub`), ask before uploading (on by default), and loop when KOReader starts.
+Optional: KOReader library folders (default: KOReader's home folder), download folder (default: `BookOrbit` inside the home folder), file types (default: `epub`) and ask before uploading (on by default).
+
+## Automatic loop
+
+**Tools → OrbitLoop → Automatic loop** runs OrbitLoop for you. Turn on any mix of:
+
+| Option | When it runs |
+|---|---|
+| When KOReader starts | About 15 seconds after KOReader opens |
+| When the device wakes up | A few seconds after the device wakes from sleep |
+| When Wi-Fi connects | Right after Wi-Fi comes on |
+| On a schedule | Every hour, every 6 hours, every 12 hours, once a day or once a week |
+
+- Automatic loops only run when Wi-Fi is already on. They never turn Wi-Fi on themselves.
+- A scheduled loop that's due while the device is asleep or offline runs as soon as it wakes up or Wi-Fi comes back.
+- Wake and Wi-Fi loops run at most once every 5 minutes, so switching apps doesn't trigger a flood of loops.
+- Automatic loops never ask questions. With "Ask before uploading" on (the default), books waiting to go to BookOrbit are listed and go up the next time you tap **Loop now**. Turn it off to let automatic loops upload too.
+- Automatic loops only show a message when something moved, is waiting, or went wrong.
 
 ## What happens to each book
 

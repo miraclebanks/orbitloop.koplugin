@@ -139,7 +139,9 @@ stubs["luasettings"] = { open = function(_, path) local s = { data = {} }; funct
 stubs["ui/network/manager"] = { runWhenOnline = function(_, cb) cb() end, isOnline = function() return true end }
 stubs["ui/trapper"] = { wrap = function(_, f) f() end, info = function() return true end,
   confirm = function(_, text) confirm_text = text; return true end, reset = function() end }
-stubs["ui/uimanager"] = { show = function(_, w) shown[#shown+1] = w end, close = function() end, scheduleIn = function() end }
+scheduled = {}
+stubs["ui/uimanager"] = { show = function(_, w) shown[#shown+1] = w end, close = function() end,
+  scheduleIn = function(_, secs, fn) scheduled[#scheduled+1] = { secs = secs, fn = fn } end, unschedule = function() end }
 stubs["ui/widget/container/widgetcontainer"] = { extend = function(_, o) return o end }
 stubs["libs/libkoreader-lfs"] = {
   dir = function(p) local l = py_listdir(p); if not l then error("no dir") end
@@ -200,11 +202,40 @@ p.s.upload_library_id = 3; p.s.upload_library_name = "epubs"
 p.s.download_collection_id = 7; p.s.download_collection_name = "On my Boox"
 local menu = {}; p:addToMainMenu(menu)
 assert(#menu.orbitloop.sub_item_table >= 10)
-for _, item in ipairs(menu.orbitloop.sub_item_table) do if item.text_func then item.text_func() end end
+for _, item in ipairs(menu.orbitloop.sub_item_table) do
+  if item.text_func then item.text_func() end
+  if item.sub_item_table_func then
+    local sub = item.sub_item_table_func()
+    assert(#sub >= 10, "automatic menu")
+    for _, s in ipairs(sub) do if s.text_func then s.text_func() end end
+  end
+end
+-- 1) automatic loop with "ask before uploading" on: brings books in, holds uploads, asks nothing
+p:syncNow(true)
+AUTO_REPORT = shown[#shown].text
+assert(confirm_text == nil, "automatic loop must not ask")
+assert(p.s.last_sync, "last_sync recorded")
+-- 2) manual loop: asks, then uploads
 p:syncNow(false)
 REPORT = shown[#shown].text
+-- 3) schedule logic
+p.s.sync_interval = 3600
+p.s.last_sync = os.time()
+SCHED_NOT_DUE = p:autoLoop("schedule")
+p.s.last_sync = os.time() - 4000
+local before = #shown
+SCHED_DUE = p:autoLoop("schedule")
+-- wake right after a loop is ignored (5 minute gap)
+p.s.sync_on_wake = true
+WAKE_TOO_SOON = p:autoLoop("wake")
+p.s.sync_interval = nil
 p2 = p
 ''')
+print("----- automatic loop report -----")
+print((lua.globals()[b"AUTO_REPORT"] or b"").decode())
+assert b"Waiting to go to BookOrbit: 1" in lua.globals()[b"AUTO_REPORT"]
+assert lua.globals()[b"SCHED_NOT_DUE"] is False and lua.globals()[b"SCHED_DUE"] is True and lua.globals()[b"WAKE_TOO_SOON"] is False
+print("schedule: not due -> skipped, due -> ran, wake right after -> skipped")
 print("----- report shown to user -----")
 print((lua.globals()[b"REPORT"] or b"").decode())
 print("----- confirm dialog -----")
