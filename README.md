@@ -54,7 +54,7 @@ pip install lupa
 python tests/test_sync.py
 ```
 
-Pushing a `v*` tag builds a release with `orbitloop.koplugin.zip`, which is what Storefront installs. Bump `version` in `_meta.lua` before tagging.
+Publishing a GitHub release (tag like `v1.0.1`) builds `orbitloop.koplugin.zip` and attaches it; that zip is what Storefront installs. Bump `version` in `_meta.lua` first.
 
 ## License
 
