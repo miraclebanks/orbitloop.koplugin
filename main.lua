@@ -1,0 +1,859 @@
+--[[
+OrbitLoop: loops books between your KOReader library and BookOrbit, both ways.
+
+  BookOrbit -> KOReader: downloads every book in a chosen BookOrbit collection (or the whole
+                         library) that isn't already in your KOReader library.
+  KOReader -> BookOrbit: uploads books in your KOReader library folders that BookOrbit doesn't have.
+
+Books are matched by KOReader's partial-MD5 fingerprint, the same one BookOrbit and its
+official plugin use, so a book that exists on both sides is never transferred again.
+Before uploading, a title search on the server catches the same book saved as a different
+file (another edition or download), and those are skipped and listed instead.
+
+Reading progress, highlights and ratings are left to the official BookOrbit plugin.
+]]
+
+local DataStorage = require("datastorage")
+local Device = require("device")
+local InfoMessage = require("ui/widget/infomessage")
+local InputDialog = require("ui/widget/inputdialog")
+local MultiInputDialog = require("ui/widget/multiinputdialog")
+local ButtonDialog = require("ui/widget/buttondialog")
+local LuaSettings = require("luasettings")
+local NetworkMgr = require("ui/network/manager")
+local Trapper = require("ui/trapper")
+local UIManager = require("ui/uimanager")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local lfs = require("libs/libkoreader-lfs")
+local logger = require("logger")
+local util = require("util")
+local http = require("socket.http")
+local ltn12 = require("ltn12")
+local socket = require("socket")
+local socket_url = require("socket.url")
+local socketutil = require("socketutil")
+local rapidjson = require("rapidjson")
+local md5 = require("ffi/sha2").md5
+local _ = require("gettext")
+local T = require("ffi/util").template
+
+local PLUGIN_VERSION = "orbitloop-1.0.0" -- keep in step with _meta.lua
+local SETTINGS_FILE = "orbitloop.lua"
+local MATCH_BATCH = 500
+local MANIFEST_PAGE = 100
+local MAX_SCAN_DEPTH = 12
+
+local OrbitLoop = WidgetContainer:extend{
+    name = "orbitloop",
+    is_doc_only = false,
+}
+
+----------------------------------------------------------------------------------------------
+-- Small helpers
+----------------------------------------------------------------------------------------------
+
+local function isNull(v)
+    return v == nil or v == rapidjson.null
+end
+
+local function trim(s)
+    return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- "https://mirsbooks.site/" -> "https://mirsbooks.site/api/v1"
+local function normalizeApiBase(input)
+    local url = trim(input)
+    if url == "" then return nil end
+    if not url:match("^https?://") then url = "https://" .. url end
+    url = url:gsub("/+$", "")
+    url = url:gsub("/api/v1/koreader$", "/api/v1")
+    if not url:match("/api/v1$") then url = url .. "/api/v1" end
+    return url
+end
+
+local function originOf(api_base)
+    return (api_base:gsub("/api/v1$", ""))
+end
+
+local function escape(s)
+    return socket_url.escape(tostring(s))
+end
+
+-- Lowercase letters and digits only, so "The Name of the Wind" == "the-name-of-the-wind".
+local function normTitle(s)
+    return (tostring(s or ""):lower():gsub("[^%w]", ""))
+end
+
+-- Best guess at a book title from its file name.
+-- "The Gathering Storm - Robert Jordan (2).epub" -> "The Gathering Storm"
+local function titleFromFilename(name)
+    local stem = name:gsub("%.[^%.]+$", "")
+    stem = stem:gsub("%s*%(%d+%)$", "")
+    stem = stem:gsub("_", " ")
+    local before = stem:match("^(.-)%s+%-%s+[^%-]+$")
+    if before and #before >= 2 then stem = before end
+    return trim(stem)
+end
+
+-- Keep a server-supplied relative path inside the download folder.
+local function safeRelativePath(p)
+    p = tostring(p or ""):gsub("\\", "/")
+    local parts = {}
+    for raw in p:gmatch("[^/]+") do
+        if raw ~= "." and raw ~= ".." then
+            local clean = raw:gsub("[%c<>:\"|%?%*]", "_")
+            if clean ~= "" then table.insert(parts, clean) end
+        end
+    end
+    return table.concat(parts, "/")
+end
+
+local function dirname(path)
+    return path:match("^(.*)/[^/]*$") or "."
+end
+
+local function basename(path)
+    return path:match("([^/]+)$") or path
+end
+
+local function makeDirs(path)
+    if lfs.attributes(path, "mode") == "directory" then return true end
+    local built = path:sub(1, 1) == "/" and "" or "."
+    for part in path:gmatch("[^/]+") do
+        built = built .. "/" .. part
+        if lfs.attributes(built, "mode") ~= "directory" then
+            local ok = lfs.mkdir(built)
+            if not ok and lfs.attributes(built, "mode") ~= "directory" then return false end
+        end
+    end
+    return true
+end
+
+local function errorText(code, body)
+    local msg = type(body) == "table" and not isNull(body.message) and body.message or nil
+    if type(msg) == "table" then msg = table.concat(msg, ", ") end
+    if type(code) == "number" then
+        if code == 401 then return _("login was rejected (check username, password or API key)") end
+        if code == 403 then return msg and tostring(msg) or _("not allowed (check the API key has write access)") end
+        return T(_("server error %1%2"), code, msg and (": " .. tostring(msg)) or "")
+    end
+    return tostring(code or _("network error"))
+end
+
+----------------------------------------------------------------------------------------------
+-- Settings
+----------------------------------------------------------------------------------------------
+
+function OrbitLoop:init()
+    self.store = LuaSettings:open(DataStorage:getSettingsDir() .. "/" .. SETTINGS_FILE)
+    self.s = self.store.data
+    self.s.formats = self.s.formats or { "epub" }
+    self.s.hash_cache = self.s.hash_cache or {}
+    self.s.uploaded = self.s.uploaded or {}
+    if self.s.ask_before_upload == nil then self.s.ask_before_upload = true end
+    if self.ui and self.ui.menu then self.ui.menu:registerToMainMenu(self) end
+
+    if self.s.sync_on_start and not self.started_once then
+        OrbitLoop.started_once = true
+        UIManager:scheduleIn(15, function()
+            if NetworkMgr:isOnline() then self:syncNow(true) end
+        end)
+    end
+end
+
+function OrbitLoop:save()
+    self.store:flush()
+end
+
+function OrbitLoop:homeDir()
+    local home = G_reader_settings:readSetting("home_dir")
+    if not home or lfs.attributes(home, "mode") ~= "directory" then
+        home = Device.home_dir or DataStorage:getDataDir()
+    end
+    return home
+end
+
+function OrbitLoop:scanDirs()
+    if type(self.s.scan_dirs) == "table" and #self.s.scan_dirs > 0 then return self.s.scan_dirs end
+    return { self:homeDir() }
+end
+
+function OrbitLoop:downloadDir()
+    return self.s.download_dir or (self:homeDir() .. "/BookOrbit")
+end
+
+-- Login for the KOReader catalog: this plugin's own, else the official BookOrbit plugin's.
+function OrbitLoop:credentials()
+    if self.s.server_url and self.s.username and self.s.userkey then
+        return normalizeApiBase(self.s.server_url), self.s.username, self.s.userkey, "own"
+    end
+    local official = G_reader_settings:readSetting("bookorbit")
+    if type(official) == "table" and official.server_url and official.username and official.userkey then
+        return normalizeApiBase(official.server_url), official.username, official.userkey, "official"
+    end
+    return nil
+end
+
+function OrbitLoop:deviceId()
+    local id = G_reader_settings:readSetting("device_id")
+    if type(id) == "string" and id:match("^[A-Za-z0-9_-]+$") and #id <= 100 then return id end
+    if not self.s.device_id then
+        local hex = {}
+        for _i = 1, 16 do hex[#hex + 1] = string.format("%02x", math.random(0, 255)) end
+        self.s.device_id = table.concat(hex)
+        self:save()
+    end
+    return self.s.device_id
+end
+
+function OrbitLoop:deviceInfo()
+    return {
+        deviceId = self:deviceId(),
+        deviceModel = tostring(Device.model or "KOReader"):sub(1, 100),
+        pluginVersion = PLUGIN_VERSION,
+    }
+end
+
+----------------------------------------------------------------------------------------------
+-- HTTP
+----------------------------------------------------------------------------------------------
+
+-- opts.auth: "koreader" (default) or "apikey"; opts.json: table body; opts.source/length:
+-- streamed body; opts.sink: stream the response (for downloads); opts.file: long timeouts.
+function OrbitLoop:request(method, path_or_url, opts)
+    opts = opts or {}
+    local api_base, username, userkey = self:credentials()
+    if not api_base then return nil, _("not signed in") end
+    local url = path_or_url:match("^https?://") and path_or_url
+        or (path_or_url:match("^/api/") and (originOf(api_base) .. path_or_url))
+        or (api_base .. path_or_url)
+
+    local headers = { ["accept"] = "application/json" }
+    if opts.auth == "apikey" then
+        if not self.s.api_key or self.s.api_key == "" then return nil, _("no API key set") end
+        headers["x-api-key"] = self.s.api_key
+    else
+        headers["x-auth-user"] = username
+        headers["x-auth-key"] = userkey
+    end
+    for k, v in pairs(opts.headers or {}) do headers[k] = v end
+
+    local source = opts.source
+    if opts.json then
+        local body = rapidjson.encode(opts.json)
+        source = ltn12.source.string(body)
+        headers["content-type"] = "application/json"
+        headers["content-length"] = tostring(#body)
+    elseif opts.length then
+        headers["content-length"] = tostring(opts.length)
+    end
+
+    local chunks = {}
+    local sink = opts.sink or ltn12.sink.table(chunks)
+    if opts.file then
+        -- Books can take a while on a slow server or Wi-Fi: generous per-block wait, 10 min cap.
+        socketutil:set_timeout(30, 600)
+    else
+        socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
+    end
+    local code, _headers, status = socket.skip(1, http.request{
+        url = url, method = method, headers = headers, source = source, sink = sink, redirect = false,
+    })
+    socketutil:reset_timeout()
+
+    if type(code) ~= "number" then
+        logger.warn("OrbitLoop: network error", status or code)
+        return nil, tostring(status or code or "network error")
+    end
+    if opts.sink then
+        if code >= 200 and code < 300 then return true, code end
+        return nil, code
+    end
+    local raw = table.concat(chunks)
+    local decoded
+    if raw ~= "" then
+        local ok, d = pcall(rapidjson.decode, raw)
+        if ok then decoded = d end
+    end
+    if code < 200 or code >= 300 then return nil, code, decoded end
+    return decoded or {}, code
+end
+
+----------------------------------------------------------------------------------------------
+-- Local files
+----------------------------------------------------------------------------------------------
+
+function OrbitLoop:formatSet()
+    local set = {}
+    for _i, f in ipairs(self.s.formats) do set[f:lower()] = true end
+    return set
+end
+
+function OrbitLoop:scanLocal()
+    local exts = self:formatSet()
+    local files, seen = {}, {}
+    local function walk(dir, depth)
+        if depth > MAX_SCAN_DEPTH then return end
+        local ok, iter, obj = pcall(lfs.dir, dir)
+        if not ok then return end
+        for name in iter, obj do
+            if name ~= "." and name ~= ".." and not name:match("^%.") then
+                local path = dir .. "/" .. name
+                local attr = lfs.attributes(path)
+                if attr and attr.mode == "directory" then
+                    if not name:match("%.sdr$") then walk(path, depth + 1) end
+                elseif attr and attr.mode == "file" and not name:match("%.part$") then
+                    local ext = name:match("%.([^%.]+)$")
+                    if ext and exts[ext:lower()] and not seen[path] then
+                        seen[path] = true
+                        table.insert(files, { path = path, name = name, size = attr.size, mtime = attr.modification })
+                    end
+                end
+            end
+        end
+    end
+    for _i, dir in ipairs(self:scanDirs()) do
+        walk((dir:gsub("/+$", "")), 0)
+    end
+    return files
+end
+
+-- Partial MD5, cached by path + size + modification time.
+function OrbitLoop:hashOf(file)
+    local c = self.s.hash_cache[file.path]
+    if c and c.size == file.size and c.mtime == file.mtime then return c.hash end
+    local ok, h = pcall(util.partialMD5, file.path)
+    if not ok or not h then return nil end
+    self.s.hash_cache[file.path] = { size = file.size, mtime = file.mtime, hash = h }
+    return h
+end
+
+----------------------------------------------------------------------------------------------
+-- Server -> device
+----------------------------------------------------------------------------------------------
+
+function OrbitLoop:pickFile(item)
+    if type(item.files) ~= "table" then return nil end
+    for _i, fmt in ipairs(self.s.formats) do
+        for _j, f in ipairs(item.files) do
+            if tostring(f.format):lower() == fmt:lower() then return f end
+        end
+    end
+    return nil
+end
+
+function OrbitLoop:downloadOne(file, target)
+    local dir = dirname(target)
+    if not makeDirs(dir) then return nil, T(_("can't create folder %1"), dir) end
+    local part = target .. ".part"
+    local fh = io.open(part, "wb")
+    if not fh then return nil, T(_("can't write %1"), part) end
+    local url = not isNull(file.downloadUrl) and file.downloadUrl
+        or ("/koreader/plugin/catalog/files/" .. tostring(file.id) .. "/download")
+    local ok, err = self:request("GET", url, { sink = ltn12.sink.file(fh), file = true })
+    if not ok then
+        os.remove(part)
+        return nil, errorText(err)
+    end
+    local size = lfs.attributes(part, "size")
+    if not isNull(file.sizeBytes) and size ~= file.sizeBytes then
+        os.remove(part)
+        return nil, _("download was incomplete")
+    end
+    os.remove(target)
+    local renamed = os.rename(part, target)
+    if not renamed then return nil, T(_("can't save %1"), target) end
+    return true
+end
+
+function OrbitLoop:pull(local_hashes, report)
+    if not self.s.download_collection_id and not self.s.download_whole_library then
+        report.pull_skipped = true
+        return true
+    end
+    local dl_root = self:downloadDir()
+    local cursor
+    repeat
+        local q = "?size=" .. MANIFEST_PAGE .. "&deviceId=" .. escape(self:deviceId())
+        if self.s.download_collection_id then q = q .. "&collectionId=" .. tostring(self.s.download_collection_id) end
+        if cursor then q = q .. "&cursor=" .. escape(cursor) end
+        local page, code, body = self:request("GET", "/koreader/plugin/catalog/manifest" .. q)
+        if not page then return nil, errorText(code, body) end
+        for _i, item in ipairs(page.items or {}) do
+            local file = self:pickFile(item)
+            if file then
+                local hash = not isNull(file.fileHash) and tostring(file.fileHash):lower() or nil
+                if hash and local_hashes[hash] then
+                    report.already_here = report.already_here + 1
+                else
+                    if Trapper:info(T(_("Bringing a book into KOReader…\n\n%1"), item.title or "")) == false then
+                        return nil, "cancelled"
+                    end
+                    local rel = safeRelativePath(not isNull(file.devicePath) and file.devicePath or
+                        ((item.title or ("book-" .. tostring(item.id))) .. "." .. tostring(file.format)))
+                    if rel == "" then rel = "book-" .. tostring(item.id) .. "." .. tostring(file.format) end
+                    local target = dl_root .. "/" .. rel
+                    local ok, err = self:downloadOne(file, target)
+                    if ok then
+                        report.downloaded = report.downloaded + 1
+                        if hash then local_hashes[hash] = target end
+                        local attr = lfs.attributes(target)
+                        if attr then
+                            local h = self:hashOf({ path = target, size = attr.size, mtime = attr.modification })
+                            if h then local_hashes[h] = target end
+                        end
+                    else
+                        table.insert(report.errors, T(_("Download %1: %2"), item.title or "?", err))
+                    end
+                end
+            end
+        end
+        cursor = page.hasNext == true and not isNull(page.nextCursor) and page.nextCursor or nil
+    until not cursor
+    return true
+end
+
+----------------------------------------------------------------------------------------------
+-- Device -> server
+----------------------------------------------------------------------------------------------
+
+-- Returns the set of hashes BookOrbit already has.
+function OrbitLoop:serverMatches(hashes)
+    local matched = {}
+    for i = 1, #hashes, MATCH_BATCH do
+        local batch = {}
+        for j = i, math.min(i + MATCH_BATCH - 1, #hashes) do table.insert(batch, hashes[j]) end
+        local body = self:deviceInfo()
+        body.hashes = batch
+        local res, code, err_body = self:request("POST", "/koreader/plugin/match-check", { json = body })
+        if not res then return nil, errorText(code, err_body) end
+        for _k, m in ipairs(res.matches or {}) do
+            if not isNull(m.hash) then matched[tostring(m.hash):lower()] = true end
+        end
+    end
+    return matched
+end
+
+-- True when the server already has a book with this title (same book, different file).
+function OrbitLoop:titleOnServer(name)
+    local guess = titleFromFilename(name)
+    local want = normTitle(guess)
+    if #want < 3 then return false end
+    local q = "?size=10&q=" .. escape(guess) .. "&deviceId=" .. escape(self:deviceId())
+    local page = self:request("GET", "/koreader/plugin/catalog/manifest" .. q)
+    if not page then return false end
+    for _i, item in ipairs(page.items or {}) do
+        local have = normTitle(item.title)
+        if have ~= "" and (have == want or normTitle(name:gsub("%.[^%.]+$", "")):sub(1, #have) == have) then
+            return true, item.title
+        end
+    end
+    return false
+end
+
+function OrbitLoop:uploadOne(file)
+    local fh = io.open(file.path, "rb")
+    if not fh then return nil, _("can't read file") end
+    local boundary = "----OrbitLoop" .. tostring(os.time()) .. tostring(math.random(100000, 999999))
+    local filename = file.name:gsub("[\"\r\n]", "_")
+    local head = "--" .. boundary .. "\r\n"
+        .. "Content-Disposition: form-data; name=\"file\"; filename=\"" .. filename .. "\"\r\n"
+        .. "Content-Type: application/octet-stream\r\n\r\n"
+    local tail = "\r\n--" .. boundary .. "--\r\n"
+    local size = lfs.attributes(file.path, "size") or file.size
+    local source = ltn12.source.cat(ltn12.source.string(head), ltn12.source.file(fh), ltn12.source.string(tail))
+    local res, code, body = self:request("POST", "/libraries/" .. tostring(self.s.upload_library_id) .. "/upload", {
+        auth = "apikey",
+        source = source,
+        length = #head + size + #tail,
+        headers = { ["content-type"] = "multipart/form-data; boundary=" .. boundary },
+        file = true,
+    })
+    if res then return true end
+    if code == 409 then return "exists" end
+    return nil, errorText(code, body)
+end
+
+function OrbitLoop:push(local_files, report)
+    if not self.s.upload_library_id or not self.s.api_key or self.s.api_key == "" then
+        report.push_skipped = true
+        return true
+    end
+    local dl_root = self:downloadDir()
+
+    local hashes, by_hash = {}, {}
+    for _i, f in ipairs(local_files) do
+        if f.hash and not by_hash[f.hash] then
+            by_hash[f.hash] = f
+            table.insert(hashes, f.hash)
+        end
+    end
+    if #hashes == 0 then return true end
+
+    if Trapper:info(_("Checking which books BookOrbit already has…")) == false then return nil, "cancelled" end
+    local matched, err = self:serverMatches(hashes)
+    if not matched then return nil, err end
+
+    local candidates = {}
+    for _i, h in ipairs(hashes) do
+        local f = by_hash[h]
+        local in_dl = f.path:sub(1, #dl_root + 1) == dl_root .. "/"
+        if not matched[h] and not self.s.uploaded[h] and not in_dl then
+            table.insert(candidates, f)
+        end
+    end
+    if #candidates == 0 then return true end
+
+    local to_upload = {}
+    for i, f in ipairs(candidates) do
+        if Trapper:info(T(_("Looking for duplicates… %1 / %2"), i, #candidates)) == false then return nil, "cancelled" end
+        local dup, server_title = self:titleOnServer(f.name)
+        if dup then
+            table.insert(report.possible_dupes, T("%1  →  %2", f.name, server_title))
+        else
+            table.insert(to_upload, f)
+        end
+    end
+    if #to_upload == 0 then return true end
+
+    if self.s.ask_before_upload and not report.automatic then
+        local lines = {}
+        for i = 1, math.min(#to_upload, 12) do table.insert(lines, "• " .. to_upload[i].name) end
+        if #to_upload > 12 then table.insert(lines, T(_("…and %1 more"), #to_upload - 12)) end
+        local go = Trapper:confirm(T(_("Upload to BookOrbit (%2)?\nNew books: %1\n\n%3"),
+            #to_upload, self.s.upload_library_name or "?", table.concat(lines, "\n")), _("Not now"), _("Upload"))
+        if not go then
+            report.upload_declined = #to_upload
+            return true
+        end
+    end
+
+    for i, f in ipairs(to_upload) do
+        if Trapper:info(T(_("Uploading to BookOrbit… %1 / %2\n\n%3"), i, #to_upload, f.name)) == false then
+            return nil, "cancelled"
+        end
+        local ok, uerr = self:uploadOne(f)
+        if ok == "exists" then
+            report.already_there = report.already_there + 1
+            self.s.uploaded[f.hash] = true
+        elseif ok then
+            report.uploaded = report.uploaded + 1
+            self.s.uploaded[f.hash] = true
+        else
+            table.insert(report.errors, T(_("Upload %1: %2"), f.name, uerr))
+        end
+        self:save()
+    end
+    return true
+end
+
+----------------------------------------------------------------------------------------------
+-- Sync
+----------------------------------------------------------------------------------------------
+
+function OrbitLoop:syncNow(automatic)
+    if not self:credentials() then
+        if not automatic then
+            UIManager:show(InfoMessage:new{ text = _("Sign in first: open Tools → OrbitLoop → Server & login, or sign in with the official BookOrbit plugin.") })
+        end
+        return
+    end
+    if self.syncing then return end
+    NetworkMgr:runWhenOnline(function()
+        self.syncing = true
+        Trapper:wrap(function()
+            local report = {
+                automatic = automatic, downloaded = 0, already_here = 0, uploaded = 0, already_there = 0,
+                possible_dupes = {}, errors = {},
+            }
+            local ok, err = pcall(function()
+                if Trapper:info(_("Scanning your KOReader library…")) == false then error("cancelled") end
+                local files = self:scanLocal()
+                local local_hashes = {}
+                for i, f in ipairs(files) do
+                    if i % 25 == 0 and Trapper:info(T(_("Fingerprinting books… %1 / %2"), i, #files)) == false then
+                        error("cancelled")
+                    end
+                    f.hash = self:hashOf(f)
+                    if f.hash then local_hashes[f.hash] = f.path end
+                end
+                self:save()
+
+                local pulled, perr = self:pull(local_hashes, report)
+                if not pulled then error(perr) end
+
+                local pushed, uerr = self:push(files, report)
+                if not pushed then error(uerr) end
+            end)
+            self:save()
+            Trapper:reset()
+            self.syncing = false
+
+            local FileManager = require("apps/filemanager/filemanager")
+            if report.downloaded > 0 and FileManager.instance then FileManager.instance:onRefresh() end
+
+            if not ok then
+                local msg = tostring(err):gsub("^.-:%d+: ", "")
+                if msg == "cancelled" then return end
+                table.insert(report.errors, 1, msg)
+            end
+            if automatic and #report.errors == 0 and report.downloaded == 0 and report.uploaded == 0 then return end
+            UIManager:show(InfoMessage:new{ text = self:reportText(report) })
+        end)
+    end)
+end
+
+function OrbitLoop:reportText(r)
+    local lines = { _("OrbitLoop finished") , "" }
+    if r.pull_skipped then
+        table.insert(lines, _("BookOrbit → KOReader: off (choose a collection to turn on)"))
+    else
+        table.insert(lines, T(_("Into KOReader: %1   (already there: %2)"), r.downloaded, r.already_here))
+    end
+    if r.push_skipped then
+        table.insert(lines, _("KOReader → BookOrbit: off (set an API key and a library to turn on)"))
+    else
+        table.insert(lines, T(_("Into BookOrbit: %1"), r.uploaded))
+        if r.already_there > 0 then table.insert(lines, T(_("Already in BookOrbit: %1"), r.already_there)) end
+        if r.upload_declined then table.insert(lines, T(_("Waiting to upload: %1"), r.upload_declined)) end
+    end
+    if #r.possible_dupes > 0 then
+        table.insert(lines, "")
+        table.insert(lines, T(_("Not uploaded, BookOrbit has a book with the same title (%1):"), #r.possible_dupes))
+        for i = 1, math.min(#r.possible_dupes, 8) do table.insert(lines, "• " .. r.possible_dupes[i]) end
+        if #r.possible_dupes > 8 then table.insert(lines, T(_("…and %1 more"), #r.possible_dupes - 8)) end
+    end
+    if #r.errors > 0 then
+        table.insert(lines, "")
+        table.insert(lines, _("Problems:"))
+        for i = 1, math.min(#r.errors, 6) do table.insert(lines, "• " .. r.errors[i]) end
+    end
+    return table.concat(lines, "\n")
+end
+
+----------------------------------------------------------------------------------------------
+-- Menus
+----------------------------------------------------------------------------------------------
+
+function OrbitLoop:showLoginDialog()
+    local api_base, username = self:credentials()
+    local dialog
+    dialog = MultiInputDialog:new{
+        title = _("BookOrbit server & KOReader login"),
+        fields = {
+            { text = self.s.server_url or (api_base and originOf(api_base)) or "", hint = _("Server address, e.g. https://mirsbooks.site") },
+            { text = self.s.username or username or "", hint = _("KOReader username (BookOrbit → Settings → KOReader)") },
+            { text = "", hint = _("KOReader password"), text_type = "password" },
+        },
+        buttons = {{
+            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+            { text = _("Save"), is_enter_default = true, callback = function()
+                local f = dialog:getFields()
+                local base = normalizeApiBase(f[1])
+                if not base or trim(f[2]) == "" or f[3] == "" then
+                    UIManager:show(InfoMessage:new{ text = _("Fill in all three fields.") })
+                    return
+                end
+                self.s.server_url = originOf(base)
+                self.s.username = trim(f[2])
+                self.s.userkey = md5(f[3])
+                self:save()
+                UIManager:close(dialog)
+                NetworkMgr:runWhenOnline(function()
+                    local ok, code, body = self:request("GET", "/koreader/users/auth")
+                    UIManager:show(InfoMessage:new{
+                        text = ok and _("Signed in to BookOrbit.") or T(_("Couldn't sign in: %1"), errorText(code, body)),
+                    })
+                end)
+            end },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function OrbitLoop:showTextSetting(title, hint, current, on_save, description)
+    local dialog
+    dialog = InputDialog:new{
+        title = title,
+        input = current or "",
+        input_hint = hint,
+        description = description,
+        buttons = {{
+            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+            { text = _("Save"), is_enter_default = true, callback = function()
+                on_save(dialog:getInputText())
+                UIManager:close(dialog)
+            end },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+-- section: "libraries" or "collections"
+function OrbitLoop:chooseFromServer(section, title, extra_buttons, on_pick)
+    NetworkMgr:runWhenOnline(function()
+        local res, code, body = self:request("GET", "/koreader/plugin/catalog/sections/" .. section)
+        if not res then
+            UIManager:show(InfoMessage:new{ text = T(_("Couldn't load the list: %1"), errorText(code, body)) })
+            return
+        end
+        local dialog
+        local buttons = {}
+        for _i, b in ipairs(extra_buttons or {}) do
+            table.insert(buttons, {{ text = b.text, callback = function() UIManager:close(dialog); b.callback() end }})
+        end
+        for _i, entry in ipairs(res.items or {}) do
+            local id = tonumber(entry.id)
+            local name = not isNull(entry.title) and entry.title or (not isNull(entry.name) and entry.name) or tostring(entry.id)
+            if id then
+                table.insert(buttons, {{ text = name, callback = function() UIManager:close(dialog); on_pick(id, name) end }})
+            end
+        end
+        if #buttons == 0 then
+            UIManager:show(InfoMessage:new{ text = _("Nothing to choose from yet. Create one in BookOrbit first.") })
+            return
+        end
+        dialog = ButtonDialog:new{ title = title, buttons = buttons }
+        UIManager:show(dialog)
+    end)
+end
+
+function OrbitLoop:addToMainMenu(menu_items)
+    menu_items.orbitloop = {
+        text = _("OrbitLoop"),
+        sorting_hint = "tools",
+        sub_item_table = {
+            {
+                text = _("Loop now"),
+                callback = function() self:syncNow(false) end,
+                separator = true,
+            },
+            {
+                text_func = function()
+                    local api_base, _u, _k, which = self:credentials()
+                    if not api_base then return _("Server & login: not set") end
+                    return which == "official" and T(_("Server & login: using BookOrbit plugin (%1)"), originOf(api_base))
+                        or T(_("Server & login: %1"), originOf(api_base))
+                end,
+                keep_menu_open = true,
+                callback = function() self:showLoginDialog() end,
+            },
+            {
+                text_func = function()
+                    return (self.s.api_key and self.s.api_key ~= "") and _("API key for uploads: set") or _("API key for uploads: not set")
+                end,
+                keep_menu_open = true,
+                callback = function()
+                    self:showTextSetting(_("BookOrbit API key"), _("Paste your API key"), self.s.api_key, function(v)
+                        self.s.api_key = trim(v)
+                        self:save()
+                    end, _("Create one in BookOrbit: Settings → Account → API keys. Give it write access."))
+                end,
+            },
+            {
+                text_func = function()
+                    return T(_("Into BookOrbit library: %1"), self.s.upload_library_name or _("not chosen"))
+                end,
+                keep_menu_open = true,
+                callback = function()
+                    self:chooseFromServer("libraries", _("Which BookOrbit library should new KOReader books go into?"), {
+                        { text = _("Don't upload"), callback = function()
+                            self.s.upload_library_id, self.s.upload_library_name = nil, nil; self:save()
+                        end },
+                    }, function(id, name)
+                        self.s.upload_library_id, self.s.upload_library_name = id, name
+                        self:save()
+                    end)
+                end,
+            },
+            {
+                text_func = function()
+                    if self.s.download_whole_library then return _("Into KOReader from: whole library") end
+                    return T(_("Into KOReader from: %1"), self.s.download_collection_name or _("off"))
+                end,
+                keep_menu_open = true,
+                callback = function()
+                    self:chooseFromServer("collections", _("Which BookOrbit collection should loop into KOReader?"), {
+                        { text = _("Off (don't download)"), callback = function()
+                            self.s.download_collection_id, self.s.download_collection_name = nil, nil
+                            self.s.download_whole_library = nil; self:save()
+                        end },
+                        { text = _("Whole library (uses a lot of data)"), callback = function()
+                            self.s.download_collection_id, self.s.download_collection_name = nil, nil
+                            self.s.download_whole_library = true; self:save()
+                        end },
+                    }, function(id, name)
+                        self.s.download_collection_id, self.s.download_collection_name = id, name
+                        self.s.download_whole_library = nil
+                        self:save()
+                    end)
+                end,
+                separator = true,
+            },
+            {
+                text_func = function()
+                    return T(_("KOReader library folders: %1"), table.concat(self:scanDirs(), ", "))
+                end,
+                keep_menu_open = true,
+                callback = function()
+                    self:showTextSetting(_("KOReader library folders"), _("One folder per line"),
+                        table.concat(self:scanDirs(), "\n"), function(v)
+                            local dirs = {}
+                            for raw in tostring(v):gmatch("[^\r\n,]+") do
+                                local line = trim(raw)
+                                if line ~= "" then table.insert(dirs, (line:gsub("/+$", ""))) end
+                            end
+                            self.s.scan_dirs = #dirs > 0 and dirs or nil
+                            self:save()
+                        end, _("Your KOReader library: books in these folders (and subfolders) go to BookOrbit if it doesn't have them."))
+                end,
+            },
+            {
+                text_func = function() return T(_("Save downloads in: %1"), self:downloadDir()) end,
+                keep_menu_open = true,
+                callback = function()
+                    self:showTextSetting(_("Download folder"), _("Folder path"), self:downloadDir(), function(v)
+                        v = trim(v):gsub("/+$", "")
+                        self.s.download_dir = v ~= "" and v or nil
+                        self:save()
+                    end)
+                end,
+            },
+            {
+                text_func = function() return T(_("File types: %1"), table.concat(self.s.formats, ", ")) end,
+                keep_menu_open = true,
+                callback = function()
+                    self:showTextSetting(_("File types to sync"), _("e.g. epub, pdf"), table.concat(self.s.formats, ", "), function(v)
+                        local list = {}
+                        for f in tostring(v):gmatch("[%w]+") do table.insert(list, f:lower()) end
+                        if #list > 0 then self.s.formats = list; self:save() end
+                    end)
+                end,
+                separator = true,
+            },
+            {
+                text = _("Ask before uploading"),
+                checked_func = function() return self.s.ask_before_upload end,
+                callback = function() self.s.ask_before_upload = not self.s.ask_before_upload; self:save() end,
+            },
+            {
+                text = _("Loop when KOReader starts (if Wi-Fi is on)"),
+                checked_func = function() return self.s.sync_on_start == true end,
+                callback = function() self.s.sync_on_start = not self.s.sync_on_start; self:save() end,
+            },
+            {
+                text = _("Forget upload history"),
+                keep_menu_open = true,
+                callback = function()
+                    self.s.uploaded = {}
+                    self:save()
+                    UIManager:show(InfoMessage:new{ text = _("Done. Books you delete from BookOrbit can go back up on the next loop."), timeout = 3 })
+                end,
+            },
+        },
+    }
+end
+
+return OrbitLoop

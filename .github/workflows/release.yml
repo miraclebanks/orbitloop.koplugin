@@ -1,0 +1,25 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build plugin zip
+        run: |
+          mkdir -p build/orbitloop.koplugin
+          cp _meta.lua main.lua README.md LICENSE build/orbitloop.koplugin/
+          cd build && zip -r ../orbitloop.koplugin.zip orbitloop.koplugin
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" orbitloop.koplugin.zip \
+            --title "$GITHUB_REF_NAME" --generate-notes

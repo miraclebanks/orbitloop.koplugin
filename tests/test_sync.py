@@ -1,0 +1,228 @@
+"""Runs the plugin's sync against a fake BookOrbit server, with KOReader modules stubbed."""
+import hashlib, json, os, shutil, tempfile
+from lupa import LuaRuntime
+
+ROOT = tempfile.mkdtemp()
+HOME = os.path.join(ROOT, "books")
+os.makedirs(os.path.join(HOME, "Author X", "Book A"), exist_ok=True)
+os.makedirs(os.path.join(HOME, "misc"), exist_ok=True)
+os.makedirs(os.path.join(HOME, "thing.sdr"), exist_ok=True)
+
+def write(p, data):
+    with open(p, "wb") as f: f.write(data)
+
+def partial_md5(path):
+    h = hashlib.md5(); size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        for i in range(-1, 11):
+            pos = 0 if i == -1 else 1024 << (2 * i)
+            if pos >= size: break
+            f.seek(pos); h.update(f.read(1024))
+    return h.hexdigest()
+
+# Local books
+write(os.path.join(HOME, "Author X", "Book A", "Book A - Author X.epub"), b"A" * 5000)   # already on server (same hash)
+write(os.path.join(HOME, "misc", "New Story - Someone.epub"), b"N" * 7000)              # brand new -> upload
+write(os.path.join(HOME, "misc", "Dune - Frank Herbert (2).epub"), b"D2" * 4000)        # same title on server -> skip
+write(os.path.join(HOME, "misc", "notes.pdf"), b"P" * 3000)                              # pdf not synced
+write(os.path.join(HOME, "thing.sdr", "x.epub"), b"S" * 100)                             # inside .sdr -> ignored
+
+HASH_A = partial_md5(os.path.join(HOME, "Author X", "Book A", "Book A - Author X.epub"))
+SERVER_ONLY = b"Z" * 9000
+HASH_Z = hashlib.md5()
+tmpz = os.path.join(ROOT, "z.bin"); write(tmpz, SERVER_ONLY); HASH_Z = partial_md5(tmpz)
+
+requests_log = []
+uploads = []
+
+def server(method, url, headers, body):
+    requests_log.append((method, url))
+    path = url.split("://", 1)[1].split("/", 1)[1]
+    path = "/" + path
+    if path.startswith("/api/v1/koreader/plugin/match-check"):
+        assert headers.get("x-auth-user") == "mir" and headers.get("x-auth-key") == hashlib.md5(b"pw").hexdigest()
+        data = json.loads(body)
+        assert data["deviceId"] and data["deviceModel"] and data["pluginVersion"]
+        matches = [{"hash": h, "bookId": 1, "bookFileId": 1} for h in data["hashes"] if h == HASH_A]
+        return 200, json.dumps({"matches": matches, "libraryVersion": "v1"}).encode()
+    if path.startswith("/api/v1/koreader/plugin/catalog/manifest"):
+        if "q=" in path:
+            q = path.split("q=")[1].split("&")[0]
+            items = [{"id": 9, "title": "Dune", "authors": ["Frank Herbert"], "files": []}] if q.lower().startswith("dune") else []
+            return 200, json.dumps({"items": items, "hasNext": False, "nextCursor": None}).encode()
+        assert "collectionId=7" in path
+        items = [
+            {"id": 1, "title": "Book A", "files": [{"id": 11, "format": "epub", "fileHash": HASH_A, "sizeBytes": 5000,
+              "downloadUrl": "/api/v1/koreader/plugin/catalog/files/11/download", "devicePath": "Author X/Book A.epub"}]},
+            {"id": 2, "title": "Server Only", "files": [{"id": 22, "format": "epub", "fileHash": HASH_Z, "sizeBytes": len(SERVER_ONLY),
+              "downloadUrl": "/api/v1/koreader/plugin/catalog/files/22/download", "devicePath": "Someone/../Server Only.epub"}]},
+        ]
+        return 200, json.dumps({"items": items, "hasNext": False, "nextCursor": None}).encode()
+    if path.startswith("/api/v1/koreader/plugin/catalog/files/22/download"):
+        return 200, SERVER_ONLY
+    if path.startswith("/api/v1/libraries/3/upload"):
+        assert headers.get("x-api-key") == "bo_testkey"
+        assert int(headers["content-length"]) == len(body), (headers["content-length"], len(body))
+        ctype = headers["content-type"]; boundary = ctype.split("boundary=")[1]
+        assert body.startswith(b"--" + boundary.encode()) and body.endswith(("--" + boundary + "--\r\n").encode())
+        name = body.split(b'filename="')[1].split(b'"')[0].decode()
+        content = body.split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--" + boundary.encode(), 1)[0]
+        uploads.append((name, len(content)))
+        return 201, json.dumps({"bookId": 50}).encode()
+    return 404, b'{"message":"not found"}'
+
+lua = LuaRuntime(unpack_returned_tuples=True, encoding=None)
+g = lua.globals()
+
+# Python-backed helpers exposed to Lua
+def py_listdir(p):
+    p = p.decode()
+    try: return lua.table_from([n.encode() for n in sorted(os.listdir(p))])
+    except Exception: return None
+def py_attr(p):
+    p = p.decode()
+    if not os.path.exists(p): return None
+    st = os.stat(p)
+    return lua.table_from({b"mode": b"directory" if os.path.isdir(p) else b"file", b"size": st.st_size, b"modification": int(st.st_mtime)})
+def py_mkdir(p):
+    try: os.mkdir(p.decode()); return True
+    except Exception: return None
+def py_request(method, url, headers, body):
+    hdrs = {k: str(v) for k, v in headers.items()}
+    code, resp = server(method, url, hdrs, body if body is not None else b"")
+    return code, resp
+def py_json_encode(obj):
+    def conv(o):
+        if lupa.lua_type(o) == "table":
+            keys = list(o.keys())
+            if keys and all(isinstance(k, int) for k in keys): return [conv(o[k]) for k in sorted(keys)]
+            return {d(k): conv(v) for k, v in o.items()}
+        if isinstance(o, bytes): return o.decode()
+        return o
+    return json.dumps(conv(obj)).encode()
+import lupa
+g.py_listdir = py_listdir; g.py_attr = py_attr; g.py_mkdir = py_mkdir; g.py_request = py_request
+g.py_json_encode = py_json_encode
+def to_lua(o):
+    if isinstance(o, dict): return lua.table_from({k.encode(): to_lua(v) for k, v in o.items()})
+    if isinstance(o, list): return lua.table_from([to_lua(v) for v in o])
+    if isinstance(o, str): return o.encode()
+    if o is None: return lua.globals()[b"NULL"]
+    return o
+g.py_json_decode = lambda s: to_lua(json.loads(s))
+g.py_md5 = lambda s: hashlib.md5(s if isinstance(s, bytes) else s.encode()).hexdigest().encode()
+g.py_partial_md5 = lambda p: partial_md5(p.decode()).encode() if os.path.exists(p.decode()) else None
+g.HOME = HOME.encode()
+g.SETTINGS_DIR = os.path.join(ROOT, "settings").encode(); os.makedirs(g.SETTINGS_DIR)
+
+lua.execute(rb'''
+local function conv(v)
+  -- convert python json results into lua tables
+  local t = python.builtins.type(v).__name__
+  if t == "dict" then local r = {} for k in python.iter(v) do r[conv(k)] = conv(v[k]) end return r end
+  if t == "list" then local r = {} for x in python.iter(v) do r[#r+1] = conv(x) end return r end
+  if t == "NoneType" then return NULL end
+  if t == "str" then return python.builtins.str.encode(v) end
+  return v
+end
+NULL = setmetatable({}, {__name="null"})
+shown = {}
+local stubs = {}
+stubs["datastorage"] = { getSettingsDir = function() return SETTINGS_DIR end, getDataDir = function() return HOME end }
+stubs["device"] = { model = "BooxGoColor7", home_dir = HOME }
+local function widget() return { new = function(self, o) o = o or {}; o.__w = true; return o end } end
+stubs["ui/widget/infomessage"] = { new = function(_, o) return o end }
+stubs["ui/widget/inputdialog"] = widget()
+stubs["ui/widget/multiinputdialog"] = widget()
+stubs["ui/widget/buttondialog"] = widget()
+stubs["luasettings"] = { open = function(_, path) local s = { data = {} }; function s:flush() end; return s end }
+stubs["ui/network/manager"] = { runWhenOnline = function(_, cb) cb() end, isOnline = function() return true end }
+stubs["ui/trapper"] = { wrap = function(_, f) f() end, info = function() return true end,
+  confirm = function(_, text) confirm_text = text; return true end, reset = function() end }
+stubs["ui/uimanager"] = { show = function(_, w) shown[#shown+1] = w end, close = function() end, scheduleIn = function() end }
+stubs["ui/widget/container/widgetcontainer"] = { extend = function(_, o) return o end }
+stubs["libs/libkoreader-lfs"] = {
+  dir = function(p) local l = py_listdir(p); if not l then error("no dir") end
+        local i = 0; local names = {".", ".."}; for k = 1, #l do names[#names+1] = l[k] end
+        return function() i = i + 1; return names[i] end, nil end,
+  attributes = function(p, key) local a = py_attr(p); if not a then return nil end
+        if key then return a[key] end; return { mode = a.mode, size = a.size, modification = a.modification } end,
+  mkdir = function(p) return py_mkdir(p) end,
+}
+stubs["logger"] = { warn = function() end, dbg = function() end, info = function() end }
+stubs["util"] = { partialMD5 = function(p) return py_partial_md5(p) end }
+-- ltn12
+local ltn12 = { sink = {}, source = {} }
+function ltn12.sink.table(t) return function(chunk) if chunk then t[#t+1] = chunk end return 1 end end
+function ltn12.sink.file(fh) return function(chunk) if chunk then fh:write(chunk) else fh:close() end return 1 end end
+function ltn12.source.string(s) local done = false return function() if done then return nil end done = true return s end end
+function ltn12.source.file(fh) return function() local c = fh:read(4096); if not c then fh:close() end return c end end
+function ltn12.source.cat(...) local srcs = {...} local i = 1
+  return function() while srcs[i] do local c = srcs[i]() if c then return c end i = i + 1 end return nil end end
+stubs["ltn12"] = ltn12
+stubs["socket"] = { skip = function(n, ...) return select(n + 1, ...) end }
+stubs["socket.url"] = { escape = function(s) return (s:gsub("[^%w%-_%.~]", function(c) return string.format("%%%02X", c:byte()) end)) end }
+stubs["socketutil"] = { set_timeout = function() end, reset_timeout = function() end, LARGE_BLOCK_TIMEOUT = 10, LARGE_TOTAL_TIMEOUT = 30 }
+stubs["socket.http"] = { request = function(req)
+    local body = nil
+    if req.source then local parts = {} while true do local c = req.source() if not c then break end parts[#parts+1] = c end body = table.concat(parts) end
+    local code, resp = py_request(req.method, req.url, req.headers, body)
+    req.sink(resp); req.sink(nil)
+    return 1, code, {}, "HTTP"
+  end }
+stubs["rapidjson"] = { null = NULL, encode = function(t) return py_json_encode(t) end, decode = function(s) return py_json_decode(s) end }
+stubs["ffi/sha2"] = { md5 = function(s) return py_md5(s) end }
+stubs["gettext"] = function(s) return s end
+stubs["ffi/util"] = { template = function(s, ...) local a = {...} return (s:gsub("%%(%d)", function(n) return tostring(a[tonumber(n)]) end)) end }
+stubs["apps/filemanager/filemanager"] = { instance = nil }
+function require(name) local m = stubs[name]; if m == nil then error("unstubbed require " .. name) end return m end
+G_reader_settings = { readSetting = function(_, k)
+  if k == "home_dir" then return HOME end
+  if k == "bookorbit" then return { server_url = "https://mirsbooks.site/api/v1", username = "mir", userkey = py_md5("pw") } end
+  return nil end }
+''')
+# Lua tables passed to python need dict conversion for headers
+def d(x): return x.decode() if isinstance(x, bytes) else str(x)
+def py_request2(method, url, headers, body):
+    hdrs = {d(k): d(v) for k, v in headers.items()}
+    code, resp = server(d(method), d(url), hdrs, body if body is not None else b"")
+    return code, resp
+g.py_request = py_request2
+
+plugin = lua.execute("return load(...)()", open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "main.lua"),"rb").read())
+lua.globals()[b"Plugin"] = plugin
+lua.execute(rb'''
+local p = setmetatable({}, { __index = Plugin })
+p.ui = nil
+Plugin.init(p)
+p.s.api_key = "bo_testkey"
+p.s.upload_library_id = 3; p.s.upload_library_name = "epubs"
+p.s.download_collection_id = 7; p.s.download_collection_name = "On my Boox"
+local menu = {}; p:addToMainMenu(menu)
+assert(#menu.orbitloop.sub_item_table >= 10)
+for _, item in ipairs(menu.orbitloop.sub_item_table) do if item.text_func then item.text_func() end end
+p:syncNow(false)
+REPORT = shown[#shown].text
+p2 = p
+''')
+print("----- report shown to user -----")
+print((lua.globals()[b"REPORT"] or b"").decode())
+print("----- confirm dialog -----")
+print((lua.globals()[b"confirm_text"] or b"").decode())
+print("----- checks -----")
+dl = os.path.join(HOME, "BookOrbit", "Someone", "Server Only.epub")
+print("downloaded server-only book:", os.path.exists(dl), os.path.getsize(dl) if os.path.exists(dl) else None)
+print("book A NOT downloaded again:", not os.path.exists(os.path.join(HOME, "BookOrbit", "Author X")))
+print("uploads:", uploads)
+assert uploads == [("New Story - Someone.epub", 7000)], uploads
+assert os.path.exists(dl) and os.path.getsize(dl) == len(SERVER_ONLY)
+assert not any(".sdr" in u[0] for u in uploads)
+
+# Second run: nothing should transfer again
+uploads.clear()
+lua.execute(b"p2:syncNow(false); REPORT2 = shown[#shown].text")
+print("----- second run -----")
+print((lua.globals()[b"REPORT2"] or b"").decode())
+assert uploads == [], uploads
+print("ALL CHECKS PASSED")
+shutil.rmtree(ROOT)
