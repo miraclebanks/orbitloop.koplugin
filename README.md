@@ -13,7 +13,7 @@ Reading progress, highlights, ratings and statuses are handled by the official B
 
 ## Install
 
-**With Storefront:** search for "orbitloop" and install.
+**With Storefront:** coming soon. OrbitLoop will appear in Storefront's catalog after its next update. Until then, you can find it by switching Storefront's **Catalog Source** to **Direct GitHub API** (gear icon → Settings) and searching "orbitloop", or install it manually.
 
 **Manually:** download `orbitloop.koplugin.zip` from the [latest release](../../releases/latest), unzip it, copy the `orbitloop.koplugin` folder into `koreader/plugins/`, and restart KOReader.
 
