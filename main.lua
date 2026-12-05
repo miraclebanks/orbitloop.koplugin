@@ -42,7 +42,7 @@ local T = require("ffi/util").template
 local BG_POLL = 2          -- seconds between checks on a background loop
 local BG_TIMEOUT = 30 * 60 -- give up on a background loop after this long
 local TITLE_RECHECK = 7 * 24 * 3600 -- automatic loops re-ask BookOrbit about a title weekly
-local PLUGIN_VERSION = "orbitloop-1.5.0" -- keep in step with _meta.lua
+local PLUGIN_VERSION = "orbitloop-1.5.1" -- keep in step with _meta.lua
 local SETTINGS_FILE = "orbitloop.lua"
 local MATCH_BATCH = 500
 local MANIFEST_PAGE = 100
@@ -342,6 +342,35 @@ local function addProblem(report, raw, book)
     if book and book ~= "" then table.insert(entry.books, book) end
     return fatal
 end
+
+-- "about 3 min left" style estimate. done/total can be counts or bytes.
+local function clock()
+    if socket.gettime then return socket.gettime() end
+    return os.time()
+end
+
+local function etaText(started, done, total)
+    if not started or not done or not total or done <= 0 or total <= done then return "" end
+    local elapsed = clock() - started
+    if elapsed < 3 then return "" end
+    local left = (total - done) * elapsed / done
+    if left < 45 then return _("less than a minute left") end
+    if left < 90 then return _("about a minute left") end
+    local mins = math.floor(left / 60 + 0.5)
+    if mins < 60 then return T(_("about %1 min left"), mins) end
+    local h, m = math.floor(mins / 60), mins % 60
+    if m == 0 then return T(_("about %1 h left"), h) end
+    return T(_("about %1 h %2 min left"), h, m)
+end
+
+-- Progress line with an estimate on its own line when there is one.
+local function withEta(text, started, done, total)
+    local eta = etaText(started, done, total)
+    if eta == "" then return text end
+    return text .. "\n" .. eta
+end
+
+OrbitLoop._etaText = etaText -- for tests
 
 local function plural(n, one, many)
     return n == 1 and T(one, n) or T(many, n)
@@ -797,6 +826,8 @@ function OrbitLoop:pull(local_hashes, report, local_titles)
     local dl_root = self:downloadDir()
     -- "Only unfinished books": ask BookOrbit for unread and in-progress books only.
     local statuses = self.s.unfinished_in and { "unread", "reading" } or { false }
+    local todo, queued = {}, {}
+    if self:progress(_("Checking what's in BookOrbit…")) == false then return nil, "cancelled" end
     for _s, status in ipairs(statuses) do
     local cursor
     repeat
@@ -810,41 +841,51 @@ function OrbitLoop:pull(local_hashes, report, local_titles)
             local file = self:pickFile(item)
             if file then
                 local hash = not isNull(file.fileHash) and tostring(file.fileHash):lower() or nil
-                if hash and local_hashes[hash] then
-                    report.already_here = report.already_here + 1
+                if hash and (local_hashes[hash] or queued[hash]) then
+                    if local_hashes[hash] then report.already_here = report.already_here + 1 end
                 elseif local_titles and indexHas(local_titles, item.title) then
                     -- Same book, different file (another edition or download): don't make a copy.
                     report.same_title_here = report.same_title_here + 1
                     local _found, path = indexHas(local_titles, item.title)
                     if type(path) == "string" then table.insert(report.pairs, { path = path, item = item }) end
                 else
-                    if self:progress(T(_("Bringing a book into KOReader…\n\n%1"), item.title or "")) == false then
-                        return nil, "cancelled"
-                    end
-                    local rel = safeRelativePath(not isNull(file.devicePath) and file.devicePath or
-                        ((item.title or ("book-" .. tostring(item.id))) .. "." .. tostring(file.format)))
-                    if rel == "" then rel = "book-" .. tostring(item.id) .. "." .. tostring(file.format) end
-                    local target = dl_root .. "/" .. rel
-                    local ok, err = self:downloadOne(file, target)
-                    if ok then
-                        report.downloaded = report.downloaded + 1
-                        if hash then local_hashes[hash] = target end
-                        local attr = lfs.attributes(target)
-                        if attr then
-                            local h = self:hashOf({ path = target, size = attr.size, mtime = attr.modification })
-                            if h then local_hashes[h] = target end
-                        end
-                    else
-                        if addProblem(report, err, item.title) then
-                            report.stopped_early = true
-                            return nil, "handled"
-                        end
-                    end
+                    if hash then queued[hash] = true end
+                    table.insert(todo, { item = item, file = file, hash = hash })
                 end
             end
         end
         cursor = page.hasNext == true and not isNull(page.nextCursor) and page.nextCursor or nil
     until not cursor
+    end
+
+    local dl_total, dl_done, t_dl = 0, 0, clock()
+    for _i, t in ipairs(todo) do dl_total = dl_total + (tonumber(t.file.sizeBytes) or 0) end
+    for i, t in ipairs(todo) do
+        local item, file, hash = t.item, t.file, t.hash
+        if self:progress(withEta(T(_("Bringing books into KOReader… %1 / %2\n\n%3"), i, #todo, item.title or ""),
+                t_dl, dl_done, dl_total)) == false then
+            return nil, "cancelled"
+        end
+        local rel = safeRelativePath(not isNull(file.devicePath) and file.devicePath or
+            ((item.title or ("book-" .. tostring(item.id))) .. "." .. tostring(file.format)))
+        if rel == "" then rel = "book-" .. tostring(item.id) .. "." .. tostring(file.format) end
+        local target = dl_root .. "/" .. rel
+        local ok, err = self:downloadOne(file, target)
+        dl_done = dl_done + (tonumber(file.sizeBytes) or 0)
+        if ok then
+            report.downloaded = report.downloaded + 1
+            if hash then local_hashes[hash] = target end
+            local attr = lfs.attributes(target)
+            if attr then
+                local h = self:hashOf({ path = target, size = attr.size, mtime = attr.modification })
+                if h then local_hashes[h] = target end
+            end
+        else
+            if addProblem(report, err, item.title) then
+                report.stopped_early = true
+                return nil, "handled"
+            end
+        end
     end
     return true
 end
@@ -958,8 +999,9 @@ function OrbitLoop:push(local_files, report)
     if #candidates == 0 then return true end
 
     local to_upload = {}
+    local t_dupes = clock()
     for i, f in ipairs(candidates) do
-        if self:progress(T(_("Looking for duplicates… %1 / %2"), i, #candidates)) == false then return nil, "cancelled" end
+        if self:progress(withEta(T(_("Looking for duplicates… %1 / %2"), i, #candidates), t_dupes, i - 1, #candidates)) == false then return nil, "cancelled" end
         local dup, server_item
         local miss = self.s.title_miss[f.hash]
         if self.s.server_has[f.hash] then
@@ -1002,10 +1044,13 @@ function OrbitLoop:push(local_files, report)
         end
     end
 
+    local up_total, up_done, t_up = 0, 0, clock()
+    for _i, f in ipairs(to_upload) do up_total = up_total + (f.size or 0) end
     for i, f in ipairs(to_upload) do
-        if self:progress(T(_("Uploading to BookOrbit… %1 / %2\n\n%3"), i, #to_upload, f.name)) == false then
+        if self:progress(withEta(T(_("Uploading to BookOrbit… %1 / %2\n\n%3"), i, #to_upload, f.name), t_up, up_done, up_total)) == false then
             return nil, "cancelled"
         end
+        up_done = up_done + (f.size or 0)
         local ok, uerr = self:uploadOne(f)
         if ok == "exists" then
             report.already_there = report.already_there + 1
@@ -1057,8 +1102,9 @@ function OrbitLoop:loopWork(report)
     if self:progress(_("Scanning your KOReader library…")) == false then error("cancelled") end
     local files = self:scanLocal()
     local local_hashes = {}
+    local t0 = clock()
     for i, f in ipairs(files) do
-        if i % 25 == 0 and self:progress(T(_("Fingerprinting books… %1 / %2"), i, #files)) == false then
+        if i % 25 == 0 and self:progress(withEta(T(_("Fingerprinting books… %1 / %2"), i, #files), t0, i, #files)) == false then
             error("cancelled")
         end
         f.hash = self:hashOf(f)

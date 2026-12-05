@@ -502,5 +502,31 @@ _mv = _re.search(r'version = "([\d.]+)"', _meta)
 _pv = _re.search(r'PLUGIN_VERSION = "orbitloop-([\d.]+)"', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "main.lua")).read())
 assert _mv and _pv and _mv.group(1) == _pv.group(1), "_meta.lua missing or version mismatch"
 assert 'name = "orbitloop"' in _meta
+
+# --- time estimates ---
+lua.execute(rb"""
+local sock = require("socket")
+local now = 1000
+sock.gettime = function() return now end
+local eta = Plugin._etaText
+now = 1001; assert(eta(1000, 1, 10) == "", "too early to guess")
+now = 1010; assert(eta(1000, 5, 10) == "less than a minute left", eta(1000, 5, 10))
+now = 1060; assert(eta(1000, 1, 4) == "about 3 min left", eta(1000, 1, 4))
+now = 1600; assert(eta(1000, 1, 10) == "about 1 h 30 min left", eta(1000, 1, 10))
+now = 1600; assert(eta(1000, 1, 7) == "about 1 h left", eta(1000, 1, 7))
+assert(eta(1000, 10, 10) == "", "done")
+-- shows up in real progress messages
+local seen = {}
+local trap = require("ui/trapper")
+local old = trap.info
+trap.info = function(_, text) seen[#seen+1] = text; now = now + 20; return true end
+p3.s.uploaded = {}; p3.s.server_has = {}; p3.s.title_miss = {}
+p3:syncNow(false)
+trap.info = old
+local found = false
+for _, t in ipairs(seen) do if t:find("left") then found = true end end
+assert(found, "no estimate in: " .. table.concat(seen, " || "))
+sock.gettime = nil
+""")
 print("ALL CHECKS PASSED")
 shutil.rmtree(ROOT)

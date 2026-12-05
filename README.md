@@ -25,7 +25,7 @@ Open **Tools → OrbitLoop**:
 2. **API key:** create one in BookOrbit under **Settings → Account → API keys** with write access, and paste it in. Sending books to BookOrbit needs it because the KOReader login can only read.
 3. **Into BookOrbit library:** the library new KOReader books go into.
 4. **Into KOReader from:** the collection that loops into KOReader (for example "On my Boox"). "Whole library" works too, but brings over everything.
-5. Tap **Loop now**.
+5. Tap **Loop now**. While it works it shows what it's doing and roughly how long is left.
 
 ### Skip the typing: use a key file
 
