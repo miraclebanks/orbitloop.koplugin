@@ -20,6 +20,7 @@ local TextViewer = require("ui/widget/textviewer")
 local InputDialog = require("ui/widget/inputdialog")
 local MultiInputDialog = require("ui/widget/multiinputdialog")
 local ButtonDialog = require("ui/widget/buttondialog")
+local ConfirmBox = require("ui/widget/confirmbox")
 local LuaSettings = require("luasettings")
 local NetworkMgr = require("ui/network/manager")
 local Trapper = require("ui/trapper")
@@ -38,7 +39,7 @@ local md5 = require("ffi/sha2").md5
 local _ = require("gettext")
 local T = require("ffi/util").template
 
-local PLUGIN_VERSION = "orbitloop-1.1.1" -- keep in step with _meta.lua
+local PLUGIN_VERSION = "orbitloop-1.2.0" -- keep in step with _meta.lua
 local SETTINGS_FILE = "orbitloop.lua"
 local MATCH_BATCH = 500
 local MANIFEST_PAGE = 100
@@ -103,6 +104,52 @@ local function titleFromFilename(name)
     local before = stem:match("^(.-)%s+%-%s+[^%-]+$")
     if before and #before >= 2 then stem = before end
     return trim(stem)
+end
+
+-- Title keys for matching the same book saved as different files.
+local MIN_PREFIX = 8
+
+local function newTitleIndex()
+    return { set = {}, list = {} }
+end
+
+local function indexAdd(index, title)
+    local key = normTitle(title)
+    if #key < 3 or index.set[key] then return end
+    index.set[key] = true
+    table.insert(index.list, key)
+end
+
+-- Same title, or one title is the start of the other ("Dune" / "Dune: Deluxe Edition").
+local function indexHas(index, title)
+    local key = normTitle(title)
+    if #key < 3 then return false end
+    if index.set[key] then return true end
+    if #key < MIN_PREFIX then return false end
+    for _i, other in ipairs(index.list) do
+        if #other >= MIN_PREFIX then
+            if key:sub(1, #other) == other or other:sub(1, #key) == key then return true end
+        end
+    end
+    return false
+end
+
+-- KOReader's cover browser keeps each book's real title; use it when it's available.
+local BookInfoManager
+do
+    local ok, mod = pcall(require, "bookinfomanager")
+    if ok and type(mod) == "table" and mod.getBookInfo then BookInfoManager = mod end
+end
+
+local function titlesForFile(path, name)
+    local titles = { titleFromFilename(name), (name:gsub("%.[^%.]+$", "")) }
+    if BookInfoManager then
+        local ok, info = pcall(BookInfoManager.getBookInfo, BookInfoManager, path)
+        if ok and type(info) == "table" and type(info.title) == "string" and info.title ~= "" then
+            table.insert(titles, info.title)
+        end
+    end
+    return titles
 end
 
 -- Keep a server-supplied relative path inside the download folder.
@@ -529,7 +576,7 @@ function OrbitLoop:downloadOne(file, target)
     return true
 end
 
-function OrbitLoop:pull(local_hashes, report)
+function OrbitLoop:pull(local_hashes, report, local_titles)
     if not self.s.download_collection_id and not self.s.download_whole_library then
         report.pull_skipped = true
         return true
@@ -548,6 +595,9 @@ function OrbitLoop:pull(local_hashes, report)
                 local hash = not isNull(file.fileHash) and tostring(file.fileHash):lower() or nil
                 if hash and local_hashes[hash] then
                     report.already_here = report.already_here + 1
+                elseif local_titles and indexHas(local_titles, item.title) then
+                    -- Same book, different file (another edition or download): don't make a copy.
+                    report.same_title_here = report.same_title_here + 1
                 else
                     if self:progress(T(_("Bringing a book into KOReader…\n\n%1"), item.title or "")) == false then
                         return nil, "cancelled"
@@ -673,9 +723,9 @@ function OrbitLoop:push(local_files, report)
     local to_upload = {}
     for i, f in ipairs(candidates) do
         if self:progress(T(_("Looking for duplicates… %1 / %2"), i, #candidates)) == false then return nil, "cancelled" end
-        local dup, server_title = self:titleOnServer(f.name)
+        local dup = self:titleOnServer(f.name)
         if dup then
-            table.insert(report.possible_dupes, T("%1  →  %2", f.name, server_title))
+            report.same_title_there = report.same_title_there + 1
         else
             table.insert(to_upload, f)
         end
@@ -739,7 +789,7 @@ function OrbitLoop:syncNow(automatic)
         self.quiet = automatic and true or false
         Trapper:wrap(function()
             local report = {
-                automatic = automatic, downloaded = 0, already_here = 0, uploaded = 0, already_there = 0,
+                automatic = automatic, downloaded = 0, already_here = 0, same_title_here = 0, same_title_there = 0, uploaded = 0, already_there = 0,
                 possible_dupes = {}, problems = {}, problem_index = {},
             }
             local ok, err = pcall(function()
@@ -755,7 +805,15 @@ function OrbitLoop:syncNow(automatic)
                 end
                 self:save()
 
-                local pulled, perr = self:pull(local_hashes, report)
+                local dl_prefix = self:downloadDir() .. "/"
+                local local_titles = newTitleIndex()
+                for _i, f in ipairs(files) do
+                    if f.path:sub(1, #dl_prefix) ~= dl_prefix then
+                        for _j, t in ipairs(titlesForFile(f.path, f.name)) do indexAdd(local_titles, t) end
+                    end
+                end
+
+                local pulled, perr = self:pull(local_hashes, report, local_titles)
                 if not pulled then error(perr) end
 
                 local pushed, uerr = self:push(files, report)
@@ -787,6 +845,107 @@ function OrbitLoop:syncNow(automatic)
     end)
 end
 
+----------------------------------------------------------------------------------------------
+-- Duplicate cleanup
+----------------------------------------------------------------------------------------------
+
+-- Books OrbitLoop downloaded that are also in your library under the same title.
+function OrbitLoop:findDuplicateDownloads()
+    local dl_root = self:downloadDir()
+    local dl_prefix = dl_root .. "/"
+    local files = self:scanLocal()
+    local originals, downloaded = newTitleIndex(), {}
+    for _i, f in ipairs(files) do
+        if f.path:sub(1, #dl_prefix) == dl_prefix then
+            table.insert(downloaded, f)
+        else
+            for _j, t in ipairs(titlesForFile(f.path, f.name)) do indexAdd(originals, t) end
+        end
+    end
+    -- the download folder may also sit outside the scanned folders
+    if lfs.attributes(dl_root, "mode") == "directory" and #downloaded == 0 then
+        local saved = self.s.scan_dirs
+        self.s.scan_dirs = { dl_root }
+        for _i, f in ipairs(self:scanLocal()) do table.insert(downloaded, f) end
+        self.s.scan_dirs = saved
+    end
+    local dupes = {}
+    for _i, f in ipairs(downloaded) do
+        for _j, t in ipairs(titlesForFile(f.path, f.name)) do
+            if indexHas(originals, t) then
+                table.insert(dupes, f)
+                break
+            end
+        end
+    end
+    table.sort(dupes, function(a, b) return a.name:lower() < b.name:lower() end)
+    return dupes, dl_root
+end
+
+local function removeEmptyDirs(dir, stop_at)
+    while dir and dir ~= stop_at and dir:sub(1, #stop_at) == stop_at do
+        local empty = true
+        local ok, iter, obj = pcall(lfs.dir, dir)
+        if not ok then return end
+        for name in iter, obj do
+            if name ~= "." and name ~= ".." then empty = false; break end
+        end
+        if not empty or not lfs.rmdir(dir) then return end
+        dir = dirname(dir)
+    end
+end
+
+function OrbitLoop:deleteBookFile(path)
+    local ok_ds, DocSettings = pcall(require, "docsettings")
+    if ok_ds and DocSettings and DocSettings.open then
+        pcall(function() DocSettings:open(path):purge() end)
+    end
+    local removed = os.remove(path)
+    self.s.hash_cache[path] = nil
+    return removed and true or false
+end
+
+function OrbitLoop:showDuplicateCleanup()
+    local dupes, dl_root = self:findDuplicateDownloads()
+    if #dupes == 0 then
+        UIManager:show(InfoMessage:new{
+            text = _("No duplicates found. Every book OrbitLoop brought in is one you didn't already have."),
+        })
+        return
+    end
+    local lines = {}
+    for i = 1, math.min(#dupes, 15) do table.insert(lines, "• " .. dupes[i].name) end
+    if #dupes > 15 then table.insert(lines, T(_("…and %1 more"), #dupes - 15)) end
+    UIManager:show(ConfirmBox:new{
+        text = plural(#dupes,
+            _("I found %1 book in the OrbitLoop download folder that you already have elsewhere under the same title."),
+            _("I found %1 books in the OrbitLoop download folder that you already have elsewhere under the same title."))
+            .. "\n\n" .. _("Delete these extra copies? Your original copies stay, and OrbitLoop won't download them again. Reading progress saved on the extra copies is deleted with them.")
+            .. "\n\n" .. table.concat(lines, "\n"),
+        ok_text = _("Delete copies"),
+        cancel_text = _("Keep them"),
+        ok_callback = function()
+            local removed, failed = 0, 0
+            for _i, f in ipairs(dupes) do
+                if self:deleteBookFile(f.path) then
+                    removed = removed + 1
+                    removeEmptyDirs(dirname(f.path), dl_root)
+                else
+                    failed = failed + 1
+                end
+            end
+            self:save()
+            local FileManager = require("apps/filemanager/filemanager")
+            if FileManager.instance then FileManager.instance:onRefresh() end
+            local msg = plural(removed, _("Deleted %1 extra copy."), _("Deleted %1 extra copies."))
+            if failed > 0 then
+                msg = msg .. "\n" .. plural(failed, _("I couldn't delete %1 file."), _("I couldn't delete %1 files."))
+            end
+            UIManager:show(InfoMessage:new{ text = msg })
+        end,
+    })
+end
+
 function OrbitLoop:reportTitle(r)
     if #r.problems == 0 then return _("OrbitLoop: all done!") end
     if r.stopped_early then return _("OrbitLoop stopped early") end
@@ -803,6 +962,11 @@ function OrbitLoop:reportText(r)
             .. (r.already_here > 0 and (" " .. plural(r.already_here, _("(%1 was already here.)"), _("(%1 were already here.)"))) or ""))
     elseif not r.stopped_early then
         table.insert(lines, _("KOReader already has everything from your collection."))
+    end
+    if r.same_title_here > 0 then
+        table.insert(lines, plural(r.same_title_here,
+            _("I skipped %1 book you already have here under the same title, so you don't get a second copy."),
+            _("I skipped %1 books you already have here under the same title, so you don't get second copies.")))
     end
     -- KOReader -> BookOrbit
     if r.push_skipped then
@@ -825,13 +989,10 @@ function OrbitLoop:reportText(r)
             _("%1 new books are waiting to go to BookOrbit. Tap Loop now to look them over.")))
     end
 
-    if #r.possible_dupes > 0 then
-        table.insert(lines, "")
-        table.insert(lines, plural(#r.possible_dupes,
-            _("I held back %1 book because BookOrbit already has one with the same title (probably another edition):"),
-            _("I held back %1 books because BookOrbit already has ones with the same titles (probably other editions):")))
-        for i = 1, math.min(#r.possible_dupes, 8) do table.insert(lines, "• " .. r.possible_dupes[i]) end
-        if #r.possible_dupes > 8 then table.insert(lines, T(_("…and %1 more"), #r.possible_dupes - 8)) end
+    if r.same_title_there > 0 then
+        table.insert(lines, plural(r.same_title_there,
+            _("%1 book here is already in BookOrbit under the same title, so I didn't send a second copy."),
+            _("%1 books here are already in BookOrbit under the same title, so I didn't send second copies.")))
     end
 
     if #r.problems > 0 then
@@ -856,7 +1017,7 @@ end
 function OrbitLoop:showReport(r)
     local text = self:reportText(r)
     local _n, line_count = text:gsub("\n", "")
-    if #r.problems == 0 and #r.possible_dupes == 0 and line_count < 6 then
+    if #r.problems == 0 and line_count < 6 then
         UIManager:show(InfoMessage:new{
             text = self:reportTitle(r) .. "\n\n" .. text,
             timeout = r.automatic and 6 or nil,
@@ -1132,6 +1293,11 @@ function OrbitLoop:addToMainMenu(menu_items)
                     return T(_("Automatic loop: %1"), #on > 0 and table.concat(on, ", ") or _("off"))
                 end,
                 sub_item_table_func = function() return self:autoMenu() end,
+            },
+            {
+                text = _("Remove duplicate copies"),
+                keep_menu_open = true,
+                callback = function() self:showDuplicateCleanup() end,
             },
             {
                 text = _("Forget upload history"),

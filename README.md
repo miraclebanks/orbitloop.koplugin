@@ -52,10 +52,13 @@ Optional: KOReader library folders (default: KOReader's home folder), download f
 |---|---|---|
 | Same file | Same file | Nothing to do |
 | No | In your loop collection | Brings it into KOReader |
+| Yes, as a different file with the same title | In your loop collection | Skips it, so you don't get a second copy |
 | Yes | No book with that title | Sends it to BookOrbit (after you confirm) |
-| Yes | Different file, same title | Holds it back and lists it as a possible duplicate |
+| Yes | Different file, same title | Leaves it alone, since BookOrbit already has that book |
 
-Books OrbitLoop brought into KOReader are never sent back up. "Forget upload history" lets a book you deleted from BookOrbit go up again.
+Books OrbitLoop brought into KOReader are never sent back up.
+
+**Remove duplicate copies** (Tools → OrbitLoop) finds books in OrbitLoop's download folder that you already have elsewhere under the same title, shows you the list, and deletes only those extra copies. Your originals stay, and OrbitLoop won't download those books again. Titles are matched using KOReader's book info when available, and file names otherwise. "Forget upload history" lets a book you deleted from BookOrbit go up again.
 
 ## Requirements
 

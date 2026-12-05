@@ -24,7 +24,8 @@ def partial_md5(path):
 write(os.path.join(HOME, "Author X", "Book A", "Book A - Author X.epub"), b"A" * 5000)   # already on server (same hash)
 write(os.path.join(HOME, "misc", "New Story - Someone.epub"), b"N" * 7000)              # brand new -> upload
 write(os.path.join(HOME, "misc", "Dune - Frank Herbert (2).epub"), b"D2" * 4000)        # same title on server -> skip
-write(os.path.join(HOME, "misc", "notes.pdf"), b"P" * 3000)                              # pdf not synced
+write(os.path.join(HOME, "misc", "notes.pdf"), b"P" * 3000)
+write(os.path.join(HOME, "misc", "Twin Title - Some Author.epub"), b"T1" * 3000)            # same title as a server book, different file                              # pdf not synced
 write(os.path.join(HOME, "thing.sdr", "x.epub"), b"S" * 100)                             # inside .sdr -> ignored
 
 HASH_A = partial_md5(os.path.join(HOME, "Author X", "Book A", "Book A - Author X.epub"))
@@ -50,11 +51,14 @@ def server(method, url, headers, body):
         if "q=" in path:
             q = path.split("q=")[1].split("&")[0]
             items = [{"id": 9, "title": "Dune", "authors": ["Frank Herbert"], "files": []}] if q.lower().startswith("dune") else []
+            if q.lower().startswith("twin"): items = [{"id": 8, "title": "Twin Title", "files": []}]
             return 200, json.dumps({"items": items, "hasNext": False, "nextCursor": None}).encode()
         assert "collectionId=7" in path
         extra = [{"id": 30 + i, "title": "Lost Book %d" % i, "files": [{"id": 30 + i, "format": "epub", "fileHash": "f" * 31 + str(i), "sizeBytes": 10,
                   "downloadUrl": "/api/v1/koreader/plugin/catalog/files/3%d/download" % i, "devicePath": "Lost/Lost %d.epub" % i}]} for i in range(5)] if NETDROP else []
         items = extra + [
+            {"id": 8, "title": "Twin Title", "files": [{"id": 88, "format": "epub", "fileHash": "e" * 32, "sizeBytes": 5,
+              "downloadUrl": "/api/v1/koreader/plugin/catalog/files/88/download", "devicePath": "Some Author/Twin Title.epub"}]},
             {"id": 1, "title": "Book A", "files": [{"id": 11, "format": "epub", "fileHash": HASH_A, "sizeBytes": 5000,
               "downloadUrl": "/api/v1/koreader/plugin/catalog/files/11/download", "devicePath": "Author X/Book A.epub"}]},
             {"id": 2, "title": "Server Only", "files": [{"id": 22, "format": "epub", "fileHash": HASH_Z, "sizeBytes": len(SERVER_ONLY),
@@ -106,6 +110,10 @@ def py_json_encode(obj):
         return o
     return json.dumps(conv(obj)).encode()
 import lupa
+def py_rmdir(p):
+    try: os.rmdir(p.decode()); return True
+    except Exception: return None
+g.py_rmdir = py_rmdir
 g.py_listdir = py_listdir; g.py_attr = py_attr; g.py_mkdir = py_mkdir; g.py_request = py_request
 g.py_json_encode = py_json_encode
 def to_lua(o):
@@ -141,6 +149,7 @@ stubs["ui/widget/textviewer"] = { new = function(_, o) o.viewer = true; return o
 stubs["ui/widget/inputdialog"] = widget()
 stubs["ui/widget/multiinputdialog"] = widget()
 stubs["ui/widget/buttondialog"] = widget()
+stubs["ui/widget/confirmbox"] = { new = function(_, o) o.confirm = true; return o end }
 stubs["luasettings"] = { open = function(_, path) local s = { data = {} }; function s:flush() end; return s end }
 stubs["ui/network/manager"] = { runWhenOnline = function(_, cb) cb() end, isOnline = function() return true end }
 stubs["ui/trapper"] = { wrap = function(_, f) f() end, info = function() return true end,
@@ -156,6 +165,7 @@ stubs["libs/libkoreader-lfs"] = {
   attributes = function(p, key) local a = py_attr(p); if not a then return nil end
         if key then return a[key] end; return { mode = a.mode, size = a.size, modification = a.modification } end,
   mkdir = function(p) return py_mkdir(p) end,
+  rmdir = function(p) return py_rmdir(p) end,
 }
 stubs["logger"] = { warn = function() end, dbg = function() end, info = function() end }
 stubs["util"] = { partialMD5 = function(p) return py_partial_md5(p) end }
@@ -273,5 +283,29 @@ assert title == "OrbitLoop stopped early"
 assert text.count("couldn't reach your BookOrbit server") == 1
 assert "No address associated" not in text
 assert "Lost Book" not in text  # connection problems don't list books
+NETDROP = False
+# Same-title book on the device was never downloaded as a second copy
+twin_copy = os.path.join(HOME, "BookOrbit", "Some Author", "Twin Title.epub")
+assert not os.path.exists(twin_copy), "same-title book must not be downloaded again"
+assert not any("Twin" in u[0] for u in uploads)
+print("same-title book: not downloaded, not uploaded")
+
+# Duplicate cleanup: plant an extra copy of a book that already exists elsewhere
+dup = os.path.join(HOME, "BookOrbit", "Frank Herbert", "Dune.epub")
+os.makedirs(os.path.dirname(dup), exist_ok=True); write(dup, b"DUNECOPY" * 100)
+server_only = os.path.join(HOME, "BookOrbit", "Someone", "Server Only.epub")
+assert os.path.exists(server_only)
+lua.execute(b"p2:showDuplicateCleanup(); CB = shown[#shown]")
+cb = lua.globals()[b"CB"]
+print("----- cleanup prompt -----"); print(cb[b"text"].decode())
+assert cb[b"confirm"] is True and b"Dune.epub" in cb[b"text"] and b"Server Only" not in cb[b"text"]
+lua.execute(b"CB.ok_callback(); DONE = shown[#shown].text")
+print(lua.globals()[b"DONE"].decode())
+assert not os.path.exists(dup), "extra copy deleted"
+assert not os.path.exists(os.path.dirname(dup)), "empty author folder tidied"
+assert os.path.exists(os.path.join(HOME, "misc", "Dune - Frank Herbert (2).epub")), "original kept"
+assert os.path.exists(server_only), "books you only have in BookOrbit are kept"
+lua.execute(b"p2:showDuplicateCleanup(); NONE = shown[#shown].text")
+print(lua.globals()[b"NONE"].decode())
 print("ALL CHECKS PASSED")
 shutil.rmtree(ROOT)
