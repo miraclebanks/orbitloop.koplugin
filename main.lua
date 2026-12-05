@@ -39,7 +39,7 @@ local md5 = require("ffi/sha2").md5
 local _ = require("gettext")
 local T = require("ffi/util").template
 
-local PLUGIN_VERSION = "orbitloop-1.2.0" -- keep in step with _meta.lua
+local PLUGIN_VERSION = "orbitloop-1.3.0" -- keep in step with _meta.lua
 local SETTINGS_FILE = "orbitloop.lua"
 local MATCH_BATCH = 500
 local MANIFEST_PAGE = 100
@@ -113,22 +113,23 @@ local function newTitleIndex()
     return { set = {}, list = {} }
 end
 
-local function indexAdd(index, title)
+local function indexAdd(index, title, path)
     local key = normTitle(title)
     if #key < 3 or index.set[key] then return end
-    index.set[key] = true
+    index.set[key] = path or true
     table.insert(index.list, key)
 end
 
 -- Same title, or one title is the start of the other ("Dune" / "Dune: Deluxe Edition").
+-- Returns true plus the path that was indexed under the matching title.
 local function indexHas(index, title)
     local key = normTitle(title)
     if #key < 3 then return false end
-    if index.set[key] then return true end
+    if index.set[key] then return true, index.set[key] end
     if #key < MIN_PREFIX then return false end
     for _i, other in ipairs(index.list) do
         if #other >= MIN_PREFIX then
-            if key:sub(1, #other) == other or other:sub(1, #key) == key then return true end
+            if key:sub(1, #other) == other or other:sub(1, #key) == key then return true, index.set[other] end
         end
     end
     return false
@@ -150,6 +151,85 @@ local function titlesForFile(path, name)
         end
     end
     return titles
+end
+
+-- What this device knows about a book: KOReader's book info when available, else the file name.
+local function deviceMeta(path, name)
+    local m = { authors = {} }
+    if BookInfoManager then
+        local ok, info = pcall(BookInfoManager.getBookInfo, BookInfoManager, path)
+        if ok and type(info) == "table" then
+            if type(info.title) == "string" and info.title ~= "" then m.title = info.title end
+            if type(info.authors) == "string" then
+                for a in info.authors:gmatch("[^\n]+") do table.insert(m.authors, trim(a)) end
+            end
+            if type(info.series) == "string" and info.series ~= "" then m.seriesName = info.series end
+            if tonumber(info.series_index) then m.seriesIndex = tonumber(info.series_index) end
+        end
+    end
+    if not m.title then m.title = titleFromFilename(name) end
+    if #m.authors == 0 then
+        local stem = name:gsub("%.[^%.]+$", ""):gsub("%s*%(%d+%)$", "")
+        local author = stem:match("^.-%s+%-%s+([^%-]+)$")
+        if author and trim(author) ~= "" then table.insert(m.authors, trim(author)) end
+    end
+    return m
+end
+
+local function serverMeta(item)
+    local m = { title = not isNull(item.title) and item.title or nil, authors = {} }
+    for _i, a in ipairs(type(item.authors) == "table" and item.authors or {}) do
+        if not isNull(a) and a ~= "" then table.insert(m.authors, a) end
+    end
+    if not isNull(item.seriesName) and item.seriesName ~= "" then m.seriesName = item.seriesName end
+    if not isNull(item.seriesIndex) then m.seriesIndex = tonumber(item.seriesIndex) end
+    return m
+end
+
+-- A title that came from a file name rather than real metadata.
+local function looksMessy(t)
+    if not t or t == "" then return true end
+    return t:find("_") ~= nil or t:lower():find("%.epub") ~= nil or t:lower():find("%.pdf") ~= nil
+        or (t == t:lower() and t:find("%a") ~= nil) or (not t:find(" ") and #t > 15)
+end
+
+local function isUnknownAuthor(list)
+    return #list == 0 or (#list == 1 and (list[1]:lower() == "unknown" or list[1]:lower() == "unknown author"))
+end
+
+-- Best of both: BookOrbit's details usually come from a metadata lookup, so they win when
+-- both sides have a value, unless BookOrbit's looks like a file name. Gaps on either side
+-- are filled from the other.
+local function mergeMeta(dev, srv)
+    local m = {}
+    if looksMessy(srv.title) and not looksMessy(dev.title) then m.title = dev.title
+    else m.title = srv.title or dev.title end
+    m.authors = isUnknownAuthor(srv.authors) and dev.authors or srv.authors
+    m.seriesName = srv.seriesName or dev.seriesName
+    if srv.seriesName then m.seriesIndex = srv.seriesIndex or dev.seriesIndex
+    else m.seriesIndex = dev.seriesIndex end
+    return m
+end
+
+local function sameList(a, b)
+    if #a ~= #b then return false end
+    for i = 1, #a do if a[i] ~= b[i] then return false end end
+    return true
+end
+
+local function seriesIndexText(n)
+    if not n then return nil end
+    if n == math.floor(n) then return tostring(math.floor(n)) end
+    return tostring(n)
+end
+
+-- "Title - Author.epub", safe for any file system.
+local function fileNameFor(meta, ext)
+    local base = meta.title or "Untitled"
+    if meta.authors and meta.authors[1] then base = base .. " - " .. meta.authors[1] end
+    base = base:gsub("[/\\:%*%?\"<>|%c]", " "):gsub("%s+", " ")
+    base = trim(base):sub(1, 150)
+    return base .. "." .. ext
 end
 
 -- Keep a server-supplied relative path inside the download folder.
@@ -218,6 +298,9 @@ local function friendlyError(raw)
     end
     if low:find("no api key", 1, true) then
         return "apikey", _("To send books to BookOrbit, add an API key under API key for uploads."), false
+    end
+    if low:find("not allowed", 1, true) and low:find("metadata", 1, true) then
+        return "forbidden-meta", _("BookOrbit wouldn't let me change a book's details. Give your API key permission to edit metadata, or switch \"When the same book is on both sides\" to Match BookOrbit."), false
     end
     if low:find("not allowed", 1, true) then
         return "forbidden", _("BookOrbit wouldn't take the upload. Make sure your API key has write access and is allowed to upload to this library."), false
@@ -598,6 +681,8 @@ function OrbitLoop:pull(local_hashes, report, local_titles)
                 elseif local_titles and indexHas(local_titles, item.title) then
                     -- Same book, different file (another edition or download): don't make a copy.
                     report.same_title_here = report.same_title_here + 1
+                    local _found, path = indexHas(local_titles, item.title)
+                    if type(path) == "string" then table.insert(report.pairs, { path = path, item = item }) end
                 else
                     if self:progress(T(_("Bringing a book into KOReader…\n\n%1"), item.title or "")) == false then
                         return nil, "cancelled"
@@ -661,7 +746,7 @@ function OrbitLoop:titleOnServer(name)
     for _i, item in ipairs(page.items or {}) do
         local have = normTitle(item.title)
         if have ~= "" and (have == want or normTitle(name:gsub("%.[^%.]+$", "")):sub(1, #have) == have) then
-            return true, item.title
+            return true, item
         end
     end
     return false
@@ -723,9 +808,10 @@ function OrbitLoop:push(local_files, report)
     local to_upload = {}
     for i, f in ipairs(candidates) do
         if self:progress(T(_("Looking for duplicates… %1 / %2"), i, #candidates)) == false then return nil, "cancelled" end
-        local dup = self:titleOnServer(f.name)
+        local dup, server_item = self:titleOnServer(f.name)
         if dup then
             report.same_title_there = report.same_title_there + 1
+            if type(server_item) == "table" then table.insert(report.pairs, { path = f.path, item = server_item }) end
         else
             table.insert(to_upload, f)
         end
@@ -790,7 +876,8 @@ function OrbitLoop:syncNow(automatic)
         Trapper:wrap(function()
             local report = {
                 automatic = automatic, downloaded = 0, already_here = 0, same_title_here = 0, same_title_there = 0, uploaded = 0, already_there = 0,
-                possible_dupes = {}, problems = {}, problem_index = {},
+                possible_dupes = {}, problems = {}, problem_index = {}, pairs = {},
+                renamed = 0, updated_there = 0,
             }
             local ok, err = pcall(function()
                 if self:progress(_("Scanning your KOReader library…")) == false then error("cancelled") end
@@ -809,7 +896,7 @@ function OrbitLoop:syncNow(automatic)
                 local local_titles = newTitleIndex()
                 for _i, f in ipairs(files) do
                     if f.path:sub(1, #dl_prefix) ~= dl_prefix then
-                        for _j, t in ipairs(titlesForFile(f.path, f.name)) do indexAdd(local_titles, t) end
+                        for _j, t in ipairs(titlesForFile(f.path, f.name)) do indexAdd(local_titles, t, f.path) end
                     end
                 end
 
@@ -818,6 +905,8 @@ function OrbitLoop:syncNow(automatic)
 
                 local pushed, uerr = self:push(files, report)
                 if not pushed then error(uerr) end
+
+                self:reconcilePairs(report)
             end)
             if ok then self.s.last_sync = os.time() end
             self:save()
@@ -843,6 +932,101 @@ function OrbitLoop:syncNow(automatic)
             self:showReport(report)
         end)
     end)
+end
+
+----------------------------------------------------------------------------------------------
+-- Matching details when the same book is on both sides
+----------------------------------------------------------------------------------------------
+
+local MATCH_MODES = {
+    { "keep", _("Leave both as they are") },
+    { "bookorbit", _("Match BookOrbit (rename books on this device)") },
+    { "device", _("Match this device (update BookOrbit)") },
+    { "merge", _("Merge the best of both") },
+}
+
+function OrbitLoop:matchModeText()
+    for _i, m in ipairs(MATCH_MODES) do
+        if m[1] == (self.s.match_mode or "keep") then return m[2] end
+    end
+    return MATCH_MODES[1][2]
+end
+
+-- Rename a book the way KOReader's own file browser does, so reading progress, history
+-- and collections follow it. Skips the book that's open right now.
+function OrbitLoop:renameBook(path, new_name)
+    if basename(path) == new_name then return true end
+    if self.ui and self.ui.document and self.ui.document.file == path then return false end
+    local dest = dirname(path) .. "/" .. new_name
+    if lfs.attributes(dest, "mode") then
+        local stem, ext = new_name:match("^(.*)%.([^%.]+)$")
+        local n = 2
+        repeat
+            dest = dirname(path) .. "/" .. T("%1 (%2).%3", stem, n, ext)
+            n = n + 1
+        until not lfs.attributes(dest, "mode") or n > 50
+    end
+    if not os.rename(path, dest) then return false end
+    local ok_ds, DocSettings = pcall(require, "docsettings")
+    if ok_ds and DocSettings and DocSettings.updateLocation then pcall(DocSettings.updateLocation, path, dest) end
+    local ok_rh, ReadHistory = pcall(require, "readhistory")
+    if ok_rh and ReadHistory and ReadHistory.updateItem then pcall(ReadHistory.updateItem, ReadHistory, path, dest) end
+    local ok_rc, ReadCollection = pcall(require, "readcollection")
+    if ok_rc and ReadCollection and ReadCollection.updateItem then pcall(ReadCollection.updateItem, ReadCollection, path, dest) end
+    self.s.hash_cache[dest] = self.s.hash_cache[path]
+    self.s.hash_cache[path] = nil
+    return true, dest
+end
+
+function OrbitLoop:updateServerBook(book_id, srv, target)
+    local body, changed = {}, false
+    if target.title and target.title ~= srv.title then body.title = target.title; changed = true end
+    if target.authors and #target.authors > 0 and not sameList(target.authors, srv.authors) then
+        body.authors = target.authors; changed = true
+    end
+    if target.seriesName and target.seriesName ~= srv.seriesName then body.seriesName = target.seriesName; changed = true end
+    if target.seriesIndex and target.seriesIndex ~= srv.seriesIndex then
+        body.seriesIndex = seriesIndexText(target.seriesIndex); changed = true
+    end
+    if not changed then return true, false end
+    local res, code, err_body = self:request("PATCH", "/books/" .. tostring(book_id) .. "/metadata",
+        { auth = "apikey", json = body })
+    if not res then return nil, errorText(code, err_body) end
+    return true, true
+end
+
+function OrbitLoop:reconcilePairs(report)
+    local mode = self.s.match_mode or "keep"
+    if mode == "keep" or #report.pairs == 0 then return end
+    local can_update_server = self.s.api_key and self.s.api_key ~= ""
+    local seen = {}
+    for _i, pair in ipairs(report.pairs) do
+        local item = pair.item
+        if not seen[pair.path] and lfs.attributes(pair.path, "mode") == "file" and item and not isNull(item.id) then
+            seen[pair.path] = true
+            local name = basename(pair.path)
+            local dev, srv = deviceMeta(pair.path, name), serverMeta(item)
+            local target = mode == "bookorbit" and srv or mode == "device" and dev or mergeMeta(dev, srv)
+
+            if mode ~= "device" and target.title then
+                local ext = name:match("%.([^%.]+)$") or "epub"
+                local wanted = fileNameFor(target, ext)
+                if wanted ~= name then
+                    local ok = self:renameBook(pair.path, wanted)
+                    if ok then report.renamed = report.renamed + 1 end
+                end
+            end
+            if mode ~= "bookorbit" and can_update_server then
+                local ok, updated_or_err = self:updateServerBook(item.id, srv, target)
+                if ok and updated_or_err then
+                    report.updated_there = report.updated_there + 1
+                elseif not ok then
+                    if addProblem(report, updated_or_err, item.title) then return end
+                end
+            end
+        end
+    end
+    if mode ~= "bookorbit" and not can_update_server then report.match_needs_key = true end
 end
 
 ----------------------------------------------------------------------------------------------
@@ -989,6 +1173,15 @@ function OrbitLoop:reportText(r)
             _("%1 new books are waiting to go to BookOrbit. Tap Loop now to look them over.")))
     end
 
+    if r.renamed > 0 or r.updated_there > 0 then
+        local parts = {}
+        if r.renamed > 0 then table.insert(parts, plural(r.renamed, _("renamed %1 book here"), _("renamed %1 books here"))) end
+        if r.updated_there > 0 then table.insert(parts, plural(r.updated_there, _("updated %1 in BookOrbit"), _("updated %1 in BookOrbit"))) end
+        table.insert(lines, T(_("To keep matching books in step, I %1."), table.concat(parts, _(" and "))))
+    end
+    if r.match_needs_key then
+        table.insert(lines, _("To update book details in BookOrbit, add an API key first."))
+    end
     if r.same_title_there > 0 then
         table.insert(lines, plural(r.same_title_there,
             _("%1 book here is already in BookOrbit under the same title, so I didn't send a second copy."),
@@ -1164,6 +1357,25 @@ function OrbitLoop:autoMenu()
     return items
 end
 
+function OrbitLoop:matchMenu()
+    local items = {}
+    for _i, m in ipairs(MATCH_MODES) do
+        local key = m[1]
+        table.insert(items, {
+            text = m[2],
+            radio = true,
+            checked_func = function() return (self.s.match_mode or "keep") == key end,
+            callback = function() self.s.match_mode = key ~= "keep" and key or nil; self:save() end,
+        })
+    end
+    items[#items].separator = true
+    table.insert(items, {
+        text = _("Applies when OrbitLoop finds the same book on both sides as different files. Match BookOrbit renames the book here to BookOrbit's title and author. Match this device sends this device's title, author and series to BookOrbit. Merge keeps BookOrbit's details unless they look like a file name, and fills in anything missing on either side. Updating BookOrbit needs an API key that can edit metadata."),
+        enabled_func = function() return false end,
+    })
+    return items
+end
+
 function OrbitLoop:addToMainMenu(menu_items)
     menu_items.orbitloop = {
         text = _("OrbitLoop"),
@@ -1293,6 +1505,10 @@ function OrbitLoop:addToMainMenu(menu_items)
                     return T(_("Automatic loop: %1"), #on > 0 and table.concat(on, ", ") or _("off"))
                 end,
                 sub_item_table_func = function() return self:autoMenu() end,
+            },
+            {
+                text_func = function() return T(_("When the same book is on both sides: %1"), self:matchModeText()) end,
+                sub_item_table_func = function() return self:matchMenu() end,
             },
             {
                 text = _("Remove duplicate copies"),

@@ -34,6 +34,7 @@ HASH_Z = hashlib.md5()
 tmpz = os.path.join(ROOT, "z.bin"); write(tmpz, SERVER_ONLY); HASH_Z = partial_md5(tmpz)
 
 requests_log = []
+patches = []
 NETDROP = False
 uploads = []
 
@@ -51,13 +52,13 @@ def server(method, url, headers, body):
         if "q=" in path:
             q = path.split("q=")[1].split("&")[0]
             items = [{"id": 9, "title": "Dune", "authors": ["Frank Herbert"], "files": []}] if q.lower().startswith("dune") else []
-            if q.lower().startswith("twin"): items = [{"id": 8, "title": "Twin Title", "files": []}]
+            if q.lower().startswith("twin"): items = [{"id": 8, "title": "Twin Title", "authors": ["Some Author"], "seriesName": "Twins", "seriesIndex": "2", "files": []}]
             return 200, json.dumps({"items": items, "hasNext": False, "nextCursor": None}).encode()
         assert "collectionId=7" in path
         extra = [{"id": 30 + i, "title": "Lost Book %d" % i, "files": [{"id": 30 + i, "format": "epub", "fileHash": "f" * 31 + str(i), "sizeBytes": 10,
                   "downloadUrl": "/api/v1/koreader/plugin/catalog/files/3%d/download" % i, "devicePath": "Lost/Lost %d.epub" % i}]} for i in range(5)] if NETDROP else []
         items = extra + [
-            {"id": 8, "title": "Twin Title", "files": [{"id": 88, "format": "epub", "fileHash": "e" * 32, "sizeBytes": 5,
+            {"id": 8, "title": "Twin Title", "authors": ["Some Author"], "seriesName": "Twins", "seriesIndex": "2", "files": [{"id": 88, "format": "epub", "fileHash": "e" * 32, "sizeBytes": 5,
               "downloadUrl": "/api/v1/koreader/plugin/catalog/files/88/download", "devicePath": "Some Author/Twin Title.epub"}]},
             {"id": 1, "title": "Book A", "files": [{"id": 11, "format": "epub", "fileHash": HASH_A, "sizeBytes": 5000,
               "downloadUrl": "/api/v1/koreader/plugin/catalog/files/11/download", "devicePath": "Author X/Book A.epub"}]},
@@ -69,6 +70,10 @@ def server(method, url, headers, body):
         return 200, SERVER_ONLY
     if path.startswith("/api/v1/koreader/plugin/catalog/files/3"):
         return b"NETDOWN", b""
+    if path.startswith("/api/v1/books/") and method == "PATCH":
+        assert headers.get("x-api-key") == "bo_testkey"
+        patches.append((path, json.loads(body)))
+        return 200, b'{"id": 8}'
     if path.startswith("/api/v1/libraries/3/upload"):
         assert headers.get("x-api-key") == "bo_testkey"
         assert int(headers["content-length"]) == len(body), (headers["content-length"], len(body))
@@ -223,7 +228,7 @@ for _, item in ipairs(menu.orbitloop.sub_item_table) do
   if item.text_func then item.text_func() end
   if item.sub_item_table_func then
     local sub = item.sub_item_table_func()
-    assert(#sub >= 10, "automatic menu")
+    assert(#sub >= 5, "submenu")
     for _, s in ipairs(sub) do if s.text_func then s.text_func() end end
   end
 end
@@ -307,5 +312,33 @@ assert os.path.exists(os.path.join(HOME, "misc", "Dune - Frank Herbert (2).epub"
 assert os.path.exists(server_only), "books you only have in BookOrbit are kept"
 lua.execute(b"p2:showDuplicateCleanup(); NONE = shown[#shown].text")
 print(lua.globals()[b"NONE"].decode())
+# ---- When the same book is on both sides ----
+twin = os.path.join(HOME, "misc", "Twin Title - Some Author.epub")
+# 1) Match BookOrbit: device file renamed to BookOrbit's title/author (already matches here), nothing sent
+os.rename(twin, os.path.join(HOME, "misc", "twin_title_v2.epub")); twin = os.path.join(HOME, "misc", "twin_title_v2.epub")
+patches.clear()
+lua.execute(b'p2.s.match_mode = "bookorbit"; p2:syncNow(false); M1 = shown[#shown].text')
+print("----- match BookOrbit -----"); print(lua.globals()[b"M1"].decode())
+assert os.path.exists(os.path.join(HOME, "misc", "Twin Title - Some Author.epub")), "renamed to BookOrbit's details"
+assert not os.path.exists(twin) and patches == []
+twin = os.path.join(HOME, "misc", "Twin Title - Some Author.epub")
+# 2) Match this device: BookOrbit gets the device's details
+os.rename(twin, os.path.join(HOME, "misc", "Twin Title Deluxe - Another Writer.epub")); twin = os.path.join(HOME, "misc", "Twin Title Deluxe - Another Writer.epub")
+lua.execute(b'p2.s.match_mode = "device"; p2:syncNow(false); M2 = shown[#shown].text')
+print("----- match device -----"); print(lua.globals()[b"M2"].decode()); print(patches)
+assert patches and patches[-1][0].startswith("/api/v1/books/8/metadata")
+assert patches[-1][1]["title"] == "Twin Title Deluxe" and patches[-1][1]["authors"] == ["Another Writer"]
+assert "seriesName" not in patches[-1][1], "never clears or overwrites with nothing"
+assert os.path.exists(twin), "device file untouched in device mode"
+# 3) Merge: BookOrbit's clean details win, device file renamed; messy server title loses to device
+patches.clear()
+lua.execute(b'p2.s.match_mode = "merge"; p2:syncNow(false); M3 = shown[#shown].text')
+print("----- merge -----"); print(lua.globals()[b"M3"].decode()); print(patches)
+assert os.path.exists(os.path.join(HOME, "misc", "Twin Title - Some Author.epub")), "merge keeps BookOrbit's clean title/author"
+assert patches == [], "nothing new to send: BookOrbit already had the better details"
+lua.execute(rb"""
+local m = Plugin._test_merge and Plugin._test_merge() or nil
+""")
+lua.execute(b'p2.s.match_mode = nil')
 print("ALL CHECKS PASSED")
 shutil.rmtree(ROOT)

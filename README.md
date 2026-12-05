@@ -58,6 +58,21 @@ Optional: KOReader library folders (default: KOReader's home folder), download f
 
 Books OrbitLoop brought into KOReader are never sent back up.
 
+## When the same book is on both sides
+
+Sometimes your device and BookOrbit have the same book as different files, with different titles, authors or series. **Tools → OrbitLoop → When the same book is on both sides** decides what happens:
+
+| Option | What it does |
+|---|---|
+| Leave both as they are (default) | Nothing changes |
+| Match BookOrbit | Renames the book on your device to BookOrbit's title and author (`Title - Author.epub`) |
+| Match this device | Updates BookOrbit's title, authors and series to what your device has |
+| Merge the best of both | Uses BookOrbit's details unless they look like a file name (underscores, `.epub`, all lowercase), fills in anything missing on either side (like a series only one side knows), then updates both |
+
+- Renaming works like renaming in KOReader's file browser, so reading progress, history and collections follow the book. The book you have open is never renamed.
+- OrbitLoop never blanks out a detail. It only fills in or replaces a value with a real one.
+- Updating BookOrbit needs an API key with permission to edit metadata.
+
 **Remove duplicate copies** (Tools → OrbitLoop) finds books in OrbitLoop's download folder that you already have elsewhere under the same title, shows you the list, and deletes only those extra copies. Your originals stay, and OrbitLoop won't download those books again. Titles are matched using KOReader's book info when available, and file names otherwise. "Forget upload history" lets a book you deleted from BookOrbit go up again.
 
 ## Requirements
