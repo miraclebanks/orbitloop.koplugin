@@ -62,6 +62,8 @@ Optional: KOReader library folders (default: KOReader's home folder), download f
 | On a schedule | Every hour, every 6 hours, every 12 hours, once a day or once a week |
 
 - Automatic loops run in the background, so you can keep browsing and reading while they work. Tapping **Loop now** during one just tells you it's already running.
+- If KOReader closes or is force-closed while a loop is running, the next start skips its automatic loop and tells you, so a stuck loop can never lock you out.
+- OrbitLoop remembers what it has already checked, so after the first loop the automatic ones are quick.
 - Automatic loops only run when Wi-Fi is already on. They never turn Wi-Fi on themselves.
 - A scheduled loop that's due while the device is asleep or offline runs as soon as it wakes up or Wi-Fi comes back.
 - Wake and Wi-Fi loops run at most once every 5 minutes, so switching apps doesn't trigger a flood of loops.

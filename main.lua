@@ -41,7 +41,8 @@ local T = require("ffi/util").template
 
 local BG_POLL = 2          -- seconds between checks on a background loop
 local BG_TIMEOUT = 30 * 60 -- give up on a background loop after this long
-local PLUGIN_VERSION = "orbitloop-1.4.1" -- keep in step with _meta.lua
+local TITLE_RECHECK = 7 * 24 * 3600 -- automatic loops re-ask BookOrbit about a title weekly
+local PLUGIN_VERSION = "orbitloop-1.4.2" -- keep in step with _meta.lua
 local SETTINGS_FILE = "orbitloop.lua"
 local MATCH_BATCH = 500
 local MANIFEST_PAGE = 100
@@ -356,6 +357,8 @@ function OrbitLoop:init()
     self.s.formats = self.s.formats or { "epub" }
     self.s.hash_cache = self.s.hash_cache or {}
     self.s.uploaded = self.s.uploaded or {}
+    self.s.server_has = self.s.server_has or {}
+    self.s.title_miss = self.s.title_miss or {}
     if self.s.ask_before_upload == nil then self.s.ask_before_upload = true end
     if self.ui and self.ui.menu then self.ui.menu:registerToMainMenu(self) end
     pcall(self.importKeyFile, self, true)
@@ -363,7 +366,20 @@ function OrbitLoop:init()
     OrbitLoop._instance = self
     if not OrbitLoop.started_once then
         OrbitLoop.started_once = true
-        if self.s.sync_on_start then
+        local unfinished = self.s.loop_running
+        if unfinished then
+            -- Last time a loop was still running when KOReader closed (or was force-closed).
+            -- Don't start another one automatically; let the user open KOReader in peace.
+            self.s.loop_running = nil
+            self.s.skipped_start = (self.s.skipped_start or 0) + 1
+            self:save()
+            UIManager:scheduleIn(3, function()
+                UIManager:show(InfoMessage:new{
+                    text = _("OrbitLoop's last loop didn't finish, so I skipped the start-up loop this time. Tap Tools → OrbitLoop → Loop now when you're ready."),
+                    timeout = 8,
+                })
+            end)
+        elseif self.s.sync_on_start then
             UIManager:scheduleIn(20, function() (OrbitLoop._instance or self):autoLoop("start") end)
         end
     end
@@ -661,7 +677,7 @@ function OrbitLoop:request(method, path_or_url, opts)
         -- Books can take a while on a slow server or Wi-Fi: generous per-block wait, 10 min cap.
         socketutil:set_timeout(30, 600)
     else
-        socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
+        socketutil:set_timeout(15, 60)
     end
     local code, _headers, status = socket.skip(1, http.request{
         url = url, method = method, headers = headers, source = source, sink = sink, redirect = false,
@@ -922,7 +938,22 @@ function OrbitLoop:push(local_files, report)
     local to_upload = {}
     for i, f in ipairs(candidates) do
         if self:progress(T(_("Looking for duplicates… %1 / %2"), i, #candidates)) == false then return nil, "cancelled" end
-        local dup, server_item = self:titleOnServer(f.name)
+        local dup, server_item
+        local miss = self.s.title_miss[f.hash]
+        if self.s.server_has[f.hash] then
+            dup = true
+        elseif report.automatic and miss and os.time() - miss < TITLE_RECHECK then
+            dup = false -- checked recently; "Loop now" checks again before anything is uploaded
+        else
+            dup, server_item = self:titleOnServer(f.name)
+            if dup then
+                self.s.server_has[f.hash] = true
+                self.s.title_miss[f.hash] = nil
+            else
+                self.s.title_miss[f.hash] = os.time()
+            end
+            if i % 10 == 0 then self:save() end
+        end
         if dup then
             report.same_title_there = report.same_title_there + 1
             if type(server_item) == "table" then table.insert(report.pairs, { path = f.path, item = server_item }) end
@@ -1010,6 +1041,7 @@ function OrbitLoop:loopWork(report)
         end
         f.hash = self:hashOf(f)
         if f.hash then local_hashes[f.hash] = f.path end
+        if i % 50 == 0 then self:save() end
     end
     self:save()
 
@@ -1030,6 +1062,8 @@ end
 
 -- Wrap up a loop in the main process: rename/match books, save, refresh, tell the user.
 function OrbitLoop:finishLoop(report, ok, err)
+    self.s.loop_running = nil
+    self.s.skipped_start = nil
     if ok then
         local rok, rerr = pcall(self.reconcilePairs, self, report)
         if not rok then ok, err = false, rerr end
@@ -1079,6 +1113,8 @@ function OrbitLoop:startBackgroundLoop()
             report = plainCopy(report),
             hash_cache = plainCopy(worker.s.hash_cache),
             uploaded = plainCopy(worker.s.uploaded),
+            server_has = plainCopy(worker.s.server_has),
+            title_miss = plainCopy(worker.s.title_miss),
         }
         local tmp = result_path .. ".part"
         local f = io.open(tmp, "wb")
@@ -1092,6 +1128,8 @@ function OrbitLoop:startBackgroundLoop()
 
     OrbitLoop._bg = { pid = pid, started = os.time() }
     self.syncing = true
+    self.s.loop_running = os.time()
+    self:save()
     local function poll()
         local inst = OrbitLoop._instance or self
         local done = ffiutil.isSubProcessDone and ffiutil.isSubProcessDone(pid)
@@ -1111,6 +1149,8 @@ function OrbitLoop:startBackgroundLoop()
         local rok, result = false, nil
         if loader then rok, result = pcall(loader) end
         if not rok or type(result) ~= "table" or type(result.report) ~= "table" then
+            inst.s.loop_running = nil
+            inst:save()
             inst:scheduleNext()
             UIManager:show(InfoMessage:new{
                 text = _("The automatic loop stopped before it finished. Nothing was lost; tap Loop now to try again."),
@@ -1121,6 +1161,8 @@ function OrbitLoop:startBackgroundLoop()
         -- merge what the background process learned
         for k, v in pairs(result.hash_cache or {}) do inst.s.hash_cache[k] = v end
         for k, v in pairs(result.uploaded or {}) do inst.s.uploaded[k] = v end
+        for k, v in pairs(result.server_has or {}) do inst.s.server_has[k] = v end
+        for k, v in pairs(result.title_miss or {}) do inst.s.title_miss[k] = v end
         local rep = result.report
         for k, v in pairs(newReport(true)) do if rep[k] == nil then rep[k] = v end end
         inst:finishLoop(rep, result.ok, result.err)
@@ -1147,6 +1189,8 @@ function OrbitLoop:syncNow(automatic)
     NetworkMgr:runWhenOnline(function()
         if automatic and self:startBackgroundLoop() then return end
         self.syncing = true
+        self.s.loop_running = os.time()
+        self:save()
         self.quiet = automatic and true or false
         Trapper:wrap(function()
             local report = newReport(automatic)
@@ -1756,6 +1800,8 @@ function OrbitLoop:addToMainMenu(menu_items)
                 keep_menu_open = true,
                 callback = function()
                     self.s.uploaded = {}
+                    self.s.server_has = {}
+                    self.s.title_miss = {}
                     self:save()
                     UIManager:show(InfoMessage:new{ text = _("Done. Books you delete from BookOrbit can go back up on the next loop."), timeout = 3 })
                 end,

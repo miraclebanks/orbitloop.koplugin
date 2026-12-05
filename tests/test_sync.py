@@ -155,7 +155,8 @@ stubs["ui/widget/inputdialog"] = widget()
 stubs["ui/widget/multiinputdialog"] = widget()
 stubs["ui/widget/buttondialog"] = widget()
 stubs["ui/widget/confirmbox"] = { new = function(_, o) o.confirm = true; return o end }
-stubs["luasettings"] = { open = function(_, path) local s = { data = {} }; function s:flush() end; return s end }
+SAVED = {}
+stubs["luasettings"] = { open = function(_, path) local s = { data = SAVED[path] or {} }; function s:flush() SAVED[path] = self.data end; return s end }
 stubs["ui/network/manager"] = { runWhenOnline = function(_, cb) cb() end, isOnline = function() return true end }
 stubs["ui/trapper"] = { wrap = function(_, f) f() end, info = function() return true end,
   confirm = function(_, text) confirm_text = text; return true end, reset = function() end }
@@ -413,5 +414,40 @@ fu.runInSubProcess = nil
 assert lua.globals()[b"BG_OK"]
 print("background failure message:", lua.globals()[b"BG_FAIL"].decode()[:200])
 assert b"stopped before it finished" in lua.globals()[b"BG_FAIL"]
+
+# --- crash guard + remembered title checks ---
+lua.execute(rb"""
+-- a loop that was still running when KOReader closed: next start skips the automatic loop
+p2.s.loop_running = os.time(); p2.s.sync_on_start = true; p2:save()
+Plugin.started_once = nil
+scheduled = {}
+local p3 = setmetatable({}, { __index = Plugin }); p3.ui = nil
+Plugin.init(p3)
+assert(p3.s.loop_running == nil, "flag cleared")
+local mark = #shown
+for _, sch in ipairs(scheduled) do if sch.secs == 3 then sch.fn() end end
+local last = shown[#shown].text
+assert(#shown == mark + 1 and last:find("didn't finish"), last)
+for _, sch in ipairs(scheduled) do assert(sch.secs ~= 20, "start-up loop must be skipped") end
+GUARD_OK = true
+-- finished loops clear the flag
+p3:syncNow(false)
+assert(p3.s.loop_running == nil, "cleared after a normal loop")
+-- automatic loops reuse title answers instead of asking the server again
+local n = 0
+local orig = Plugin.titleOnServer
+Plugin.titleOnServer = function(self, name) n = n + 1; return false end
+p3.s.uploaded = {}; p3.s.server_has = {}; p3.s.title_miss = {}
+p3:syncNow(false)
+local first = n
+n = 0
+p3.s.last_sync = 0
+p3:syncNow(true)
+assert(n == 0, "automatic loop asked the server again: " .. n)
+Plugin.titleOnServer = orig
+CACHE_FIRST = first
+""")
+assert lua.globals()[b"GUARD_OK"]
+print("title checks on first loop:", lua.globals()[b"CACHE_FIRST"], "| on the automatic loop after: 0")
 print("ALL CHECKS PASSED")
 shutil.rmtree(ROOT)
