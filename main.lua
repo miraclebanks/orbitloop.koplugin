@@ -42,7 +42,7 @@ local T = require("ffi/util").template
 local BG_POLL = 2          -- seconds between checks on a background loop
 local BG_TIMEOUT = 30 * 60 -- give up on a background loop after this long
 local TITLE_RECHECK = 7 * 24 * 3600 -- automatic loops re-ask BookOrbit about a title weekly
-local PLUGIN_VERSION = "orbitloop-1.6.0" -- keep in step with _meta.lua
+local PLUGIN_VERSION = "orbitloop-1.6.1" -- keep in step with _meta.lua
 local SETTINGS_FILE = "orbitloop.lua"
 local MATCH_BATCH = 500
 local MANIFEST_PAGE = 100
@@ -378,6 +378,34 @@ end
 
 OrbitLoop._etaText = etaText -- for tests
 
+-- dir/name, or dir/stem (2).ext etc. when that's taken.
+local function freePath(dir, name)
+    local dest = dir .. "/" .. name
+    if not lfs.attributes(dest, "mode") then return dest end
+    local stem, ext = name:match("^(.*)%.([^%.]+)$")
+    if not stem then stem, ext = name, "" end
+    for n = 2, 99 do
+        dest = dir .. "/" .. T("%1 (%2)", stem, n) .. (ext ~= "" and ("." .. ext) or "")
+        if not lfs.attributes(dest, "mode") then return dest end
+    end
+    return nil
+end
+
+local function removeEmptyDirs(dir, stop_at)
+    while dir and dir ~= stop_at and dir:sub(1, #stop_at) == stop_at do
+        local empty = true
+        local ok, iter, obj = pcall(lfs.dir, dir)
+        if not ok then return end
+        for name in iter, obj do
+            if name ~= "." and name ~= ".." then empty = false; break end
+        end
+        if not empty or not lfs.rmdir(dir) then return end
+        dir = dirname(dir)
+    end
+end
+
+OrbitLoop._freePath = freePath -- for tests
+
 local function plural(n, one, many)
     return n == 1 and T(one, n) or T(many, n)
 end
@@ -394,6 +422,7 @@ function OrbitLoop:init()
     self.s.uploaded = self.s.uploaded or {}
     self.s.server_has = self.s.server_has or {}
     self.s.title_miss = self.s.title_miss or {}
+    self.s.downloaded = self.s.downloaded or {}
     self:migrateSchedule()
     if self.s.ask_before_upload == nil then self.s.ask_before_upload = true end
     if self.ui and self.ui.menu then self.ui.menu:registerToMainMenu(self) end
@@ -722,8 +751,28 @@ function OrbitLoop:scanDirs()
     return { self:homeDir() }
 end
 
+-- True when downloads land in their own folder (outside the library folders' roots), so the
+-- folder itself tells OrbitLoop which books it brought in.
+function OrbitLoop:downloadsSeparate()
+    local dl = self:downloadDir()
+    for _i, d in ipairs(self:scanDirs()) do
+        if (d:gsub("/+$", "")) == dl then return false end
+    end
+    return true
+end
+
+-- Did OrbitLoop bring this file in? (Those are never sent back up.)
+function OrbitLoop:isDownloaded(f)
+    if f.hash and self.s.downloaded[f.hash] then return true end
+    if self:downloadsSeparate() then
+        local prefix = self:downloadDir() .. "/"
+        return f.path:sub(1, #prefix) == prefix
+    end
+    return false
+end
+
 function OrbitLoop:downloadDir()
-    return self.s.download_dir or (self:homeDir() .. "/BookOrbit")
+    return self.s.download_dir or self:homeDir()
 end
 
 -- Login for the KOReader catalog: this plugin's own, else the official BookOrbit plugin's.
@@ -1068,19 +1117,40 @@ function OrbitLoop:pull(local_hashes, report, local_titles)
                 t_dl, dl_done, dl_total)) == false then
             return nil, "cancelled"
         end
-        local rel = safeRelativePath(not isNull(file.devicePath) and file.devicePath or
-            ((item.title or ("book-" .. tostring(item.id))) .. "." .. tostring(file.format)))
-        if rel == "" then rel = "book-" .. tostring(item.id) .. "." .. tostring(file.format) end
-        local target = dl_root .. "/" .. rel
-        local ok, err = self:downloadOne(file, target)
+        local ext = tostring(file.format or "epub"):lower()
+        local target
+        if self.s.download_folders == "author" then
+            local rel = safeRelativePath(not isNull(file.devicePath) and file.devicePath or
+                ((item.title or ("book-" .. tostring(item.id))) .. "." .. ext))
+            if rel == "" then rel = "book-" .. tostring(item.id) .. "." .. ext end
+            target = freePath(dirname(dl_root .. "/" .. rel), basename(rel))
+        else
+            -- Everything straight into one folder, named "Title - Author.ext".
+            local name = item.title and fileNameFor(serverMeta(item), ext)
+                or (not isNull(file.devicePath) and basename(tostring(file.devicePath)))
+                or ("book-" .. tostring(item.id) .. "." .. ext)
+            target = freePath(dl_root, name)
+        end
+        local ok, err
+        if target then
+            ok, err = self:downloadOne(file, target)
+        else
+            ok, err = nil, T(_("can't save %1"), item.title or "")
+        end
         dl_done = dl_done + (tonumber(file.sizeBytes) or 0)
         if ok then
             report.downloaded = report.downloaded + 1
-            if hash then local_hashes[hash] = target end
+            if hash then
+                local_hashes[hash] = target
+                self.s.downloaded[hash] = true
+            end
             local attr = lfs.attributes(target)
             if attr then
                 local h = self:hashOf({ path = target, size = attr.size, mtime = attr.modification })
-                if h then local_hashes[h] = target end
+                if h then
+                    local_hashes[h] = target
+                    self.s.downloaded[h] = true
+                end
             end
         else
             if addProblem(report, err, item.title) then
@@ -1189,7 +1259,7 @@ function OrbitLoop:push(local_files, report)
     local candidates = {}
     for _i, h in ipairs(hashes) do
         local f = by_hash[h]
-        local in_dl = f.path:sub(1, #dl_root + 1) == dl_root .. "/"
+        local in_dl = self:isDownloaded(f)
         if not matched[h] and not self.s.uploaded[h] and not in_dl then
             if self.s.unfinished_out and finishedOnDevice(f.path) then
                 report.finished_kept = (report.finished_kept or 0) + 1
@@ -1315,10 +1385,9 @@ function OrbitLoop:loopWork(report)
     end
     self:save()
 
-    local dl_prefix = self:downloadDir() .. "/"
     local local_titles = newTitleIndex()
     for _i, f in ipairs(files) do
-        if f.path:sub(1, #dl_prefix) ~= dl_prefix then
+        if not self:isDownloaded(f) then
             for _j, t in ipairs(titlesForFile(f.path, f.name)) do indexAdd(local_titles, t, f.path) end
         end
     end
@@ -1385,6 +1454,7 @@ function OrbitLoop:startBackgroundLoop()
             uploaded = plainCopy(worker.s.uploaded),
             server_has = plainCopy(worker.s.server_has),
             title_miss = plainCopy(worker.s.title_miss),
+            downloaded = plainCopy(worker.s.downloaded),
         }
         local tmp = result_path .. ".part"
         local f = io.open(tmp, "wb")
@@ -1433,12 +1503,60 @@ function OrbitLoop:startBackgroundLoop()
         for k, v in pairs(result.uploaded or {}) do inst.s.uploaded[k] = v end
         for k, v in pairs(result.server_has or {}) do inst.s.server_has[k] = v end
         for k, v in pairs(result.title_miss or {}) do inst.s.title_miss[k] = v end
+        for k, v in pairs(result.downloaded or {}) do inst.s.downloaded[k] = v end
         local rep = result.report
         for k, v in pairs(newReport(true)) do if rep[k] == nil then rep[k] = v end end
         inst:finishLoop(rep, result.ok, result.err)
     end
     UIManager:scheduleIn(BG_POLL, poll)
     return true
+end
+
+-- Before 1.6.1, downloads went into BookOrbit/Author/Title folders inside the home folder.
+-- Move those books into the home folder itself (once), keeping their reading progress.
+function OrbitLoop:moveOldDownloads()
+    if self.s.old_downloads_moved or self.s.download_dir or self.s.download_folders == "author" then return 0 end
+    local home = self:homeDir()
+    local old = home .. "/BookOrbit"
+    if lfs.attributes(old, "mode") ~= "directory" then
+        self.s.old_downloads_moved = true
+        self:save()
+        return 0
+    end
+    local saved = self.s.scan_dirs
+    self.s.scan_dirs = { old }
+    local ok_scan, files = pcall(self.scanLocal, self)
+    self.s.scan_dirs = saved
+    if not ok_scan then return 0 end
+    local moved, left = 0, 0
+    for _i, f in ipairs(files) do
+        local h = self:hashOf(f)
+        local dest = freePath(home, f.name)
+        local ok = dest and self:moveBook(f.path, dest)
+        if ok then
+            moved = moved + 1
+            if h then self.s.downloaded[h] = true end
+            removeEmptyDirs(dirname(f.path), home)
+        else
+            left = left + 1
+        end
+    end
+    if left == 0 then
+        removeEmptyDirs(old, home)
+        self.s.old_downloads_moved = true
+    end
+    self:save()
+    if moved > 0 then
+        local FileManager = require("apps/filemanager/filemanager")
+        if FileManager.instance then FileManager.instance:onRefresh() end
+        UIManager:show(InfoMessage:new{
+            text = plural(moved,
+                _("I moved %1 book from the BookOrbit folder into your home folder. New books from BookOrbit go straight there now."),
+                _("I moved %1 books from the BookOrbit folder into your home folder. New books from BookOrbit go straight there now.")),
+            timeout = 6,
+        })
+    end
+    return moved
 end
 
 function OrbitLoop:syncNow(automatic)
@@ -1456,6 +1574,7 @@ function OrbitLoop:syncNow(automatic)
         return
     end
     if self.syncing then return end
+    pcall(self.moveOldDownloads, self)
     NetworkMgr:runWhenOnline(function()
         if automatic and self:startBackgroundLoop() then return end
         self.syncing = true
@@ -1493,18 +1612,11 @@ end
 
 -- Rename a book the way KOReader's own file browser does, so reading progress, history
 -- and collections follow it. Skips the book that's open right now.
-function OrbitLoop:renameBook(path, new_name)
-    if basename(path) == new_name then return true end
+-- Move a book the way KOReader's file browser does, so reading progress, history and
+-- collections follow it. Skips the book that's open right now.
+function OrbitLoop:moveBook(path, dest)
+    if path == dest then return true, dest end
     if self.ui and self.ui.document and self.ui.document.file == path then return false end
-    local dest = dirname(path) .. "/" .. new_name
-    if lfs.attributes(dest, "mode") then
-        local stem, ext = new_name:match("^(.*)%.([^%.]+)$")
-        local n = 2
-        repeat
-            dest = dirname(path) .. "/" .. T("%1 (%2).%3", stem, n, ext)
-            n = n + 1
-        until not lfs.attributes(dest, "mode") or n > 50
-    end
     if not os.rename(path, dest) then return false end
     local ok_ds, DocSettings = pcall(require, "docsettings")
     if ok_ds and DocSettings and DocSettings.updateLocation then pcall(DocSettings.updateLocation, path, dest) end
@@ -1515,6 +1627,13 @@ function OrbitLoop:renameBook(path, new_name)
     self.s.hash_cache[dest] = self.s.hash_cache[path]
     self.s.hash_cache[path] = nil
     return true, dest
+end
+
+function OrbitLoop:renameBook(path, new_name)
+    if basename(path) == new_name then return true end
+    local dest = freePath(dirname(path), new_name)
+    if not dest then return false end
+    return self:moveBook(path, dest)
 end
 
 function OrbitLoop:updateServerBook(book_id, srv, target)
@@ -1575,18 +1694,18 @@ end
 -- Books OrbitLoop downloaded that are also in your library under the same title.
 function OrbitLoop:findDuplicateDownloads()
     local dl_root = self:downloadDir()
-    local dl_prefix = dl_root .. "/"
     local files = self:scanLocal()
     local originals, downloaded = newTitleIndex(), {}
     for _i, f in ipairs(files) do
-        if f.path:sub(1, #dl_prefix) == dl_prefix then
+        f.hash = self:hashOf(f)
+        if self:isDownloaded(f) then
             table.insert(downloaded, f)
         else
             for _j, t in ipairs(titlesForFile(f.path, f.name)) do indexAdd(originals, t) end
         end
     end
     -- the download folder may also sit outside the scanned folders
-    if lfs.attributes(dl_root, "mode") == "directory" and #downloaded == 0 then
+    if self:downloadsSeparate() and lfs.attributes(dl_root, "mode") == "directory" and #downloaded == 0 then
         local saved = self.s.scan_dirs
         self.s.scan_dirs = { dl_root }
         for _i, f in ipairs(self:scanLocal()) do table.insert(downloaded, f) end
@@ -1605,18 +1724,6 @@ function OrbitLoop:findDuplicateDownloads()
     return dupes, dl_root
 end
 
-local function removeEmptyDirs(dir, stop_at)
-    while dir and dir ~= stop_at and dir:sub(1, #stop_at) == stop_at do
-        local empty = true
-        local ok, iter, obj = pcall(lfs.dir, dir)
-        if not ok then return end
-        for name in iter, obj do
-            if name ~= "." and name ~= ".." then empty = false; break end
-        end
-        if not empty or not lfs.rmdir(dir) then return end
-        dir = dirname(dir)
-    end
-end
 
 function OrbitLoop:deleteBookFile(path)
     local ok_ds, DocSettings = pcall(require, "docsettings")
@@ -1641,8 +1748,8 @@ function OrbitLoop:showDuplicateCleanup()
     if #dupes > 15 then table.insert(lines, T(_("…and %1 more"), #dupes - 15)) end
     UIManager:show(ConfirmBox:new{
         text = plural(#dupes,
-            _("I found %1 book in the OrbitLoop download folder that you already have elsewhere under the same title."),
-            _("I found %1 books in the OrbitLoop download folder that you already have elsewhere under the same title."))
+            _("I found %1 book OrbitLoop brought in that you already have under the same title."),
+            _("I found %1 books OrbitLoop brought in that you already have under the same title."))
             .. "\n\n" .. _("Delete these extra copies? Your original copies stay, and OrbitLoop won't download them again. Reading progress saved on the extra copies is deleted with them.")
             .. "\n\n" .. table.concat(lines, "\n"),
         ok_text = _("Delete copies"),
@@ -2235,16 +2342,39 @@ function OrbitLoop:foldersMenu()
             end,
         },
         {
-            text_func = function() return T(_("Save downloads in: %1"), self:downloadDir()) end,
+            text_func = function()
+                return T(_("Save downloads in: %1"), self.s.download_dir or _("home folder"))
+            end,
             keep_menu_open = true,
             callback = function(tm)
-                self:showTextSetting(_("Download folder"), _("Folder path"), self:downloadDir(), function(v)
-                    v = trim(v):gsub("/+$", "")
-                    self.s.download_dir = v ~= "" and v or nil
-                    self:save()
-                    if tm then tm:updateItems() end
-                end)
+                self:showTextSetting(_("Download folder"), _("Folder path (leave empty for the home folder)"),
+                    self.s.download_dir or "", function(v)
+                        v = trim(v):gsub("/+$", "")
+                        self.s.download_dir = v ~= "" and v or nil
+                        self:save()
+                        if tm then tm:updateItems() end
+                    end, T(_("Books from BookOrbit are saved here. Leave it empty to use KOReader's home folder (%1)."), self:homeDir()))
             end,
+        },
+        {
+            text_func = function()
+                return T(_("Download folders: %1"), self.s.download_folders == "author" and _("Author folders") or _("None"))
+            end,
+            sub_item_table = {
+                {
+                    text = _("None (all books in one folder)"),
+                    radio = true,
+                    checked_func = function() return self.s.download_folders ~= "author" end,
+                    callback = function() self.s.download_folders = nil; self:save() end,
+                },
+                {
+                    text = _("Author folders (Author/Title.epub)"),
+                    radio = true,
+                    checked_func = function() return self.s.download_folders == "author" end,
+                    callback = function() self.s.download_folders = "author"; self:save() end,
+                },
+                note(_("Books are named \"Title - Author.epub\". If a name is taken, OrbitLoop adds a number instead of replacing anything. Changing this only affects new downloads.")),
+            },
         },
     }
 end

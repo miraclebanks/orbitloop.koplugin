@@ -258,10 +258,15 @@ If you used a schedule before version 1.6, it moved over as-is: *once a day* bec
 
 ![Folders menu](docs/screenshots/13-folders.png)
 
-| Setting | Default | What it does |
-|---|---|---|
-| KOReader library folders | KOReader's home folder | Books in these folders (and their subfolders) are your KOReader library. They go to BookOrbit if it doesn't have them. One folder per line. |
-| Save downloads in | `BookOrbit` inside the home folder | Where books from BookOrbit are saved. Books in here are never sent back up. |
+| Setting | Choices | Default | What it does |
+|---|---|---|---|
+| KOReader library folders | Any folders, one per line | KOReader's home folder | Books in these folders (and their subfolders) are your KOReader library. They go to BookOrbit if it doesn't have them. |
+| Save downloads in | Any folder, or empty for the home folder | KOReader's home folder | Where books from BookOrbit are saved |
+| Download folders ▸ | None, Author folders | None | **None** puts every book straight into the download folder as `Title - Author.epub`. **Author folders** uses `Author/Title.epub`. |
+
+- If a file name is already taken, OrbitLoop adds a number (`Title - Author (2).epub`) instead of replacing anything.
+- OrbitLoop remembers each book it brought in by its fingerprint, so those books are never sent back up, even though they sit right next to your own books.
+- Before version 1.6.1, downloads went into a `BookOrbit` folder with a subfolder per author. The first loop after updating moves those books into your home folder (reading progress, history and collections move with them) and removes the empty folders. If you've set your own download folder, or picked Author folders, nothing is moved.
 
 ## Account
 
@@ -279,7 +284,7 @@ See [Sign in](#1-sign-in) and [Add an API key](#2-add-an-api-key).
 
 | Row | What it does |
 |---|---|
-| Remove duplicate copies | Finds books in the download folder that you already have elsewhere under the same title, shows you the list, and deletes only those extra copies. Your originals stay, and OrbitLoop won't download those books again. Titles come from KOReader's book info when available, and file names otherwise. |
+| Remove duplicate copies | Finds books OrbitLoop brought in that you already have under the same title, shows you the list, and deletes only those extra copies. Your originals stay, and OrbitLoop won't download those books again. Titles come from KOReader's book info when available, and file names otherwise. |
 | Forget upload history | Forgets which books were already uploaded or checked, so a book you deleted from BookOrbit can go up again |
 
 ## What happens to each book
@@ -305,6 +310,7 @@ Books OrbitLoop brought into KOReader are never sent back up.
 | Books didn't come over | Check **Into KOReader from**, and **Only unfinished books** (finished books stay in BookOrbit when it's on) |
 | Books didn't go up | Check **Into BookOrbit library**, the API key, **Ask before uploading** (automatic loops leave books waiting), and **Only unfinished books** |
 | Duplicate copies on the device | **Clean-up → Remove duplicate copies** |
+| Books land in a folder you don't want | **Folders → Save downloads in** (empty = home folder) and **Download folders → None** |
 | A scheduled loop didn't run on time | The device was probably asleep or offline. It runs once when the device wakes or Wi-Fi comes back. Check **Next loop** under When to loop. |
 
 ## Requirements

@@ -306,9 +306,12 @@ print((lua.globals()[b"REPORT"] or b"").decode())
 print("----- confirm dialog -----")
 print((lua.globals()[b"confirm_text"] or b"").decode())
 print("----- checks -----")
-dl = os.path.join(HOME, "BookOrbit", "Someone", "Server Only.epub")
+dl = os.path.join(HOME, "Server Only.epub")  # straight into the home folder, no subfolders
 print("downloaded server-only book:", os.path.exists(dl), os.path.getsize(dl) if os.path.exists(dl) else None)
-print("book A NOT downloaded again:", not os.path.exists(os.path.join(HOME, "BookOrbit", "Author X")))
+print("book A NOT downloaded again:", not os.path.exists(os.path.join(HOME, "Book A.epub")))
+assert not os.path.exists(os.path.join(HOME, "Book A.epub"))
+assert not os.path.exists(os.path.join(HOME, "BookOrbit")), "no BookOrbit folder"
+assert not os.path.exists(os.path.join(HOME, "Someone")), "no author folder"
 print("uploads:", uploads)
 assert uploads == [("New Story - Someone.epub", 7000)], uploads
 assert os.path.exists(dl) and os.path.getsize(dl) == len(SERVER_ONLY)
@@ -333,15 +336,17 @@ assert "No address associated" not in text
 assert "Lost Book" not in text  # connection problems don't list books
 NETDROP = False
 # Same-title book on the device was never downloaded as a second copy
-twin_copy = os.path.join(HOME, "BookOrbit", "Some Author", "Twin Title.epub")
+twin_copy = os.path.join(HOME, "Twin Title - Some Author.epub")
 assert not os.path.exists(twin_copy), "same-title book must not be downloaded again"
 assert not any("Twin" in u[0] for u in uploads)
 print("same-title book: not downloaded, not uploaded")
 
 # Duplicate cleanup: plant an extra copy of a book that already exists elsewhere
-dup = os.path.join(HOME, "BookOrbit", "Frank Herbert", "Dune.epub")
-os.makedirs(os.path.dirname(dup), exist_ok=True); write(dup, b"DUNECOPY" * 100)
-server_only = os.path.join(HOME, "BookOrbit", "Someone", "Server Only.epub")
+dup = os.path.join(HOME, "Dune.epub")
+write(dup, b"DUNECOPY" * 100)
+lua.globals()[b"DUP_PATH"] = dup.encode()
+lua.execute(b"p2.s.downloaded[py_partial_md5(DUP_PATH)] = true")  # as if OrbitLoop had brought it in
+server_only = os.path.join(HOME, "Server Only.epub")
 assert os.path.exists(server_only)
 lua.execute(b"p2:showDuplicateCleanup(); CB = shown[#shown]")
 cb = lua.globals()[b"CB"]
@@ -350,7 +355,6 @@ assert cb[b"confirm"] is True and b"Dune.epub" in cb[b"text"] and b"Server Only"
 lua.execute(b"CB.ok_callback(); DONE = shown[#shown].text")
 print(lua.globals()[b"DONE"].decode())
 assert not os.path.exists(dup), "extra copy deleted"
-assert not os.path.exists(os.path.dirname(dup)), "empty author folder tidied"
 assert os.path.exists(os.path.join(HOME, "misc", "Dune - Frank Herbert (2).epub")), "original kept"
 assert os.path.exists(server_only), "books you only have in BookOrbit are kept"
 lua.execute(b"p2:showDuplicateCleanup(); NONE = shown[#shown].text")
@@ -492,7 +496,7 @@ p3.s.ask_before_upload = false
 p3:syncNow(false)
 UNF = shown[#shown].text
 """)
-dl = os.path.join(HOME, "BookOrbit")
+dl = HOME
 assert os.path.exists(os.path.join(dl, "Half Book.epub")), "in-progress book comes over"
 assert not os.path.exists(os.path.join(dl, "Done Book.epub")), "finished book stays in BookOrbit"
 assert not any("Finished Local" in u for u in [str(x) for x in uploads]), "finished local book not uploaded"
@@ -670,5 +674,34 @@ G_reader_settings.readSetting = orig
 """)
 print("12-hour ->", lua.globals()[b"TWELVE"].decode())
 assert lua.globals()[b"TWELVE"] == b"daily at 12:05 AM, 12:30 PM, 9:00 PM"
+
+# --- downloads from before 1.6.1 (BookOrbit/Author/Title) move into the home folder once ---
+old_dir = os.path.join(HOME, "BookOrbit", "Old Author")
+os.makedirs(old_dir, exist_ok=True)
+write(os.path.join(old_dir, "Old Book.epub"), b"OLD" * 900)
+uploads.clear()
+lua.execute(rb"""
+p3.s.old_downloads_moved = nil
+local mark = #shown
+p3:syncNow(false)
+MOVED_MSG = nil
+for i = mark + 1, #shown do if shown[i].text and shown[i].text:find("moved") then MOVED_MSG = shown[i].text end end
+""")
+assert os.path.exists(os.path.join(HOME, "Old Book.epub")), "moved into home"
+assert not os.path.exists(os.path.join(HOME, "BookOrbit")), "empty BookOrbit folders removed"
+assert not any("Old Book" in u[0] for u in uploads), "moved downloads are never uploaded"
+print("old downloads:", lua.globals()[b"MOVED_MSG"].decode())
+# a second loop doesn't try again
+lua.execute(rb"""local mark = #shown; p3:syncNow(false); for i = mark + 1, #shown do assert(not (shown[i].text or ""):find("moved"), "moved twice") end""")
+# names that are taken get a number instead of replacing a book
+lua.execute(rb"""
+local f = io.open(HOME .. "/Clash.epub", "wb"); f:write("x"); f:close()
+local p1 = Plugin._freePath(HOME, "Clash.epub")
+assert(p1 == HOME .. "/Clash (2).epub", p1)
+local f2 = io.open(p1, "wb"); f2:write("y"); f2:close()
+assert(Plugin._freePath(HOME, "Clash.epub") == HOME .. "/Clash (3).epub")
+assert(Plugin._freePath(HOME, "Fresh.epub") == HOME .. "/Fresh.epub")
+""")
+print("taken names get (2), (3)...: ok")
 print("ALL CHECKS PASSED")
 shutil.rmtree(ROOT)

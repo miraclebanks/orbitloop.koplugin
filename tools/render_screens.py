@@ -37,7 +37,6 @@ P.s.ask_before_upload = true
 P.s.sync_on_wifi = true
 P.s.last_sync = now - 12 * 60
 P.s.scan_dirs = { "/storage/emulated/0/Books" }
-P.s.download_dir = "/storage/emulated/0/Books/BookOrbit"
 P.s.schedule = { mode = "daily", times = { { h = 21, m = 0 }, { h = 8, m = 0 } }, days = { 1 }, mday = 1 }
 
 local function row(it)
