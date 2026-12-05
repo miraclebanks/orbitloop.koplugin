@@ -34,6 +34,9 @@ HASH_Z = hashlib.md5()
 tmpz = os.path.join(ROOT, "z.bin"); write(tmpz, SERVER_ONLY); HASH_Z = partial_md5(tmpz)
 
 requests_log = []
+STATUS_BOOKS = False
+FINISHED_IDS = {40}
+READING_IDS = {41}
 patches = []
 NETDROP = False
 uploads = []
@@ -65,7 +68,20 @@ def server(method, url, headers, body):
             {"id": 2, "title": "Server Only", "files": [{"id": 22, "format": "epub", "fileHash": HASH_Z, "sizeBytes": len(SERVER_ONLY),
               "downloadUrl": "/api/v1/koreader/plugin/catalog/files/22/download", "devicePath": "Someone/../Server Only.epub"}]},
         ]
+        if STATUS_BOOKS:
+            items = items + [
+                {"id": 40, "title": "Done Book", "files": [{"id": 40, "format": "epub", "fileHash": "d" * 32, "sizeBytes": 3,
+                  "downloadUrl": "/api/v1/koreader/plugin/catalog/files/40/download", "devicePath": "Done Book.epub"}]},
+                {"id": 41, "title": "Half Book", "files": [{"id": 41, "format": "epub", "fileHash": "h" * 32, "sizeBytes": 3,
+                  "downloadUrl": "/api/v1/koreader/plugin/catalog/files/41/download", "devicePath": "Half Book.epub"}]},
+            ]
+        if "readStatus=" in path:
+            st = path.split("readStatus=")[1].split("&")[0]
+            status_of = lambda it: "finished" if it["id"] in FINISHED_IDS else ("reading" if it["id"] in READING_IDS else "unread")
+            items = [it for it in items if status_of(it) == st]
         return 200, json.dumps({"items": items, "hasNext": False, "nextCursor": None}).encode()
+    if path.startswith("/api/v1/koreader/plugin/catalog/files/40/download") or path.startswith("/api/v1/koreader/plugin/catalog/files/41/download"):
+        return 200, b"abc"
     if path.startswith("/api/v1/koreader/plugin/catalog/files/22/download"):
         return 200, SERVER_ONLY
     if path.startswith("/api/v1/koreader/plugin/catalog/files/3"):
@@ -211,6 +227,12 @@ stubs["dump"] = function(v)
   end
   return ser(v)
 end
+FINISHED_PATHS = {}
+stubs["docsettings"] = {
+  hasSidecarFile = function(_, p) return FINISHED_PATHS[p] ~= nil end,
+  open = function(_, p) return { readSetting = function(_, k) if k == "summary" then return { status = FINISHED_PATHS[p] } end end } end,
+  updateLocation = function() end,
+}
 stubs["apps/filemanager/filemanager"] = { instance = nil }
 function require(name) local m = stubs[name]; if m == nil then error("unstubbed require " .. name) end return m end
 G_reader_settings = { readSetting = function(_, k)
@@ -421,7 +443,7 @@ lua.execute(rb"""
 p2.s.loop_running = os.time(); p2.s.sync_on_start = true; p2:save()
 Plugin.started_once = nil
 scheduled = {}
-local p3 = setmetatable({}, { __index = Plugin }); p3.ui = nil
+p3 = setmetatable({}, { __index = Plugin }); p3.ui = nil
 Plugin.init(p3)
 assert(p3.s.loop_running == nil, "flag cleared")
 local mark = #shown
@@ -449,5 +471,28 @@ CACHE_FIRST = first
 """)
 assert lua.globals()[b"GUARD_OK"]
 print("title checks on first loop:", lua.globals()[b"CACHE_FIRST"], "| on the automatic loop after: 0")
+
+# --- only unfinished books ---
+STATUS_BOOKS = True
+fin_local = os.path.join(HOME, "misc", "Finished Local - Me.epub")
+write(fin_local, b"F" * 2500)
+lua.globals()[b"FIN_PATH"] = fin_local.encode()
+lua.execute(rb"""
+FINISHED_PATHS[FIN_PATH] = "complete"
+p3.s.unfinished_in = true; p3.s.unfinished_out = true; p3.s.api_key = "bo_testkey"
+p3.s.ask_before_upload = false
+p3:syncNow(false)
+UNF = shown[#shown].text
+""")
+dl = os.path.join(HOME, "BookOrbit")
+assert os.path.exists(os.path.join(dl, "Half Book.epub")), "in-progress book comes over"
+assert not os.path.exists(os.path.join(dl, "Done Book.epub")), "finished book stays in BookOrbit"
+assert not any("Finished Local" in u for u in [str(x) for x in uploads]), "finished local book not uploaded"
+print("----- unfinished only -----"); print(lua.globals()[b"UNF"].decode())
+assert b"finished here" in lua.globals()[b"UNF"]
+assert b"What went wrong" not in lua.globals()[b"UNF"]
+# turned off: finished books flow again
+lua.execute(rb"""p3.s.unfinished_in = nil; p3:syncNow(false)""")
+assert os.path.exists(os.path.join(dl, "Done Book.epub")), "with the option off, finished books come over"
 print("ALL CHECKS PASSED")
 shutil.rmtree(ROOT)

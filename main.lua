@@ -42,7 +42,7 @@ local T = require("ffi/util").template
 local BG_POLL = 2          -- seconds between checks on a background loop
 local BG_TIMEOUT = 30 * 60 -- give up on a background loop after this long
 local TITLE_RECHECK = 7 * 24 * 3600 -- automatic loops re-ask BookOrbit about a title weekly
-local PLUGIN_VERSION = "orbitloop-1.4.2" -- keep in step with _meta.lua
+local PLUGIN_VERSION = "orbitloop-1.5.0" -- keep in step with _meta.lua
 local SETTINGS_FILE = "orbitloop.lua"
 local MATCH_BATCH = 500
 local MANIFEST_PAGE = 100
@@ -795,10 +795,14 @@ function OrbitLoop:pull(local_hashes, report, local_titles)
         return true
     end
     local dl_root = self:downloadDir()
+    -- "Only unfinished books": ask BookOrbit for unread and in-progress books only.
+    local statuses = self.s.unfinished_in and { "unread", "reading" } or { false }
+    for _s, status in ipairs(statuses) do
     local cursor
     repeat
         local q = "?size=" .. MANIFEST_PAGE .. "&deviceId=" .. escape(self:deviceId())
         if self.s.download_collection_id then q = q .. "&collectionId=" .. tostring(self.s.download_collection_id) end
+        if status then q = q .. "&readStatus=" .. status end
         if cursor then q = q .. "&cursor=" .. escape(cursor) end
         local page, code, body = self:request("GET", "/koreader/plugin/catalog/manifest" .. q)
         if not page then return nil, errorText(code, body) end
@@ -841,6 +845,7 @@ function OrbitLoop:pull(local_hashes, report, local_titles)
         end
         cursor = page.hasNext == true and not isNull(page.nextCursor) and page.nextCursor or nil
     until not cursor
+    end
     return true
 end
 
@@ -905,6 +910,19 @@ function OrbitLoop:uploadOne(file)
     return nil, errorText(code, body)
 end
 
+-- True when KOReader has this book marked finished (or read to the end).
+local function finishedOnDevice(path)
+    local ok, DocSettings = pcall(require, "docsettings")
+    if not ok or not DocSettings then return false end
+    if DocSettings.hasSidecarFile and not DocSettings:hasSidecarFile(path) then return false end
+    local ok2, ds = pcall(DocSettings.open, DocSettings, path)
+    if not ok2 or not ds then return false end
+    local summary = ds:readSetting("summary")
+    if type(summary) == "table" and summary.status == "complete" then return true end
+    local pct = ds:readSetting("percent_finished")
+    return type(pct) == "number" and pct >= 0.995
+end
+
 function OrbitLoop:push(local_files, report)
     if not self.s.upload_library_id or not self.s.api_key or self.s.api_key == "" then
         report.push_skipped = true
@@ -930,7 +948,11 @@ function OrbitLoop:push(local_files, report)
         local f = by_hash[h]
         local in_dl = f.path:sub(1, #dl_root + 1) == dl_root .. "/"
         if not matched[h] and not self.s.uploaded[h] and not in_dl then
-            table.insert(candidates, f)
+            if self.s.unfinished_out and finishedOnDevice(f.path) then
+                report.finished_kept = (report.finished_kept or 0) + 1
+            else
+                table.insert(candidates, f)
+            end
         end
     end
     if #candidates == 0 then return true end
@@ -1414,7 +1436,8 @@ function OrbitLoop:reportText(r)
         table.insert(lines, plural(r.downloaded, _("%1 book came into KOReader."), _("%1 books came into KOReader."))
             .. (r.already_here > 0 and (" " .. plural(r.already_here, _("(%1 was already here.)"), _("(%1 were already here.)"))) or ""))
     elseif not r.stopped_early then
-        table.insert(lines, _("KOReader already has everything from your collection."))
+        table.insert(lines, self.s.unfinished_in and _("KOReader already has every unfinished book from your collection.")
+            or _("KOReader already has everything from your collection."))
     end
     if r.same_title_here > 0 then
         table.insert(lines, plural(r.same_title_here,
@@ -1430,11 +1453,18 @@ function OrbitLoop:reportText(r)
         -- covered below
     elseif r.stopped_early then
         table.insert(lines, _("I didn't get to sending books to BookOrbit this time."))
+    elseif (r.finished_kept or 0) > 0 then
+        table.insert(lines, _("BookOrbit already has every unfinished book from this device."))
     else
         table.insert(lines, _("BookOrbit already has every book from this device."))
     end
     if r.already_there > 0 then
         table.insert(lines, plural(r.already_there, _("%1 book was already in BookOrbit."), _("%1 books were already in BookOrbit.")))
+    end
+    if (r.finished_kept or 0) > 0 then
+        table.insert(lines, plural(r.finished_kept,
+            _("I left out %1 book you've finished here, since you only send unfinished books."),
+            _("I left out %1 books you've finished here, since you only send unfinished books.")))
     end
     if r.upload_declined then
         table.insert(lines, plural(r.upload_declined,
@@ -1768,6 +1798,25 @@ function OrbitLoop:addToMainMenu(menu_items)
                     end)
                 end,
                 separator = true,
+            },
+            {
+                text = _("Only unfinished books"),
+                sub_item_table = {
+                    {
+                        text = _("Into KOReader"),
+                        checked_func = function() return self.s.unfinished_in == true end,
+                        callback = function() self.s.unfinished_in = not self.s.unfinished_in or nil; self:save() end,
+                    },
+                    {
+                        text = _("Into BookOrbit"),
+                        checked_func = function() return self.s.unfinished_out == true end,
+                        callback = function() self.s.unfinished_out = not self.s.unfinished_out or nil; self:save() end,
+                    },
+                    {
+                        text = _("Into KOReader: only books marked unread or reading in BookOrbit come over. Into BookOrbit: books you've finished in KOReader stay here. Books already on both sides aren't touched."),
+                        enabled_func = function() return false end,
+                    },
+                },
             },
             {
                 text = _("Ask before uploading"),

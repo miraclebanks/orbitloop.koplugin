@@ -50,6 +50,17 @@ The password is saved as a hash, the same way the login screen saves it.
 
 Optional: KOReader library folders (default: KOReader's home folder), download folder (default: `BookOrbit` inside the home folder), file types (default: `epub`) and ask before uploading (on by default).
 
+## Only unfinished books
+
+**Tools → OrbitLoop → Only unfinished books** has two switches:
+
+| Switch | What it does |
+|---|---|
+| Into KOReader | Only books marked unread or reading in BookOrbit come over. Finished books stay in BookOrbit. |
+| Into BookOrbit | Books you've finished in KOReader (marked finished, or read to the end) stay on the device instead of being uploaded. |
+
+Books already on both sides aren't touched either way.
+
 ## Automatic loop
 
 **Tools → OrbitLoop → Automatic loop** runs OrbitLoop for you. Turn on any mix of:
