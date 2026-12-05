@@ -39,7 +39,7 @@ local md5 = require("ffi/sha2").md5
 local _ = require("gettext")
 local T = require("ffi/util").template
 
-local PLUGIN_VERSION = "orbitloop-1.3.0" -- keep in step with _meta.lua
+local PLUGIN_VERSION = "orbitloop-1.4.0" -- keep in step with _meta.lua
 local SETTINGS_FILE = "orbitloop.lua"
 local MATCH_BATCH = 500
 local MANIFEST_PAGE = 100
@@ -356,6 +356,7 @@ function OrbitLoop:init()
     self.s.uploaded = self.s.uploaded or {}
     if self.s.ask_before_upload == nil then self.s.ask_before_upload = true end
     if self.ui and self.ui.menu then self.ui.menu:registerToMainMenu(self) end
+    pcall(self.importKeyFile, self, true)
 
     OrbitLoop._instance = self
     if not OrbitLoop.started_once then
@@ -377,6 +378,7 @@ end
 
 -- reason: "start", "wake", "wifi" or "schedule". Runs only when Wi-Fi is already on.
 function OrbitLoop:autoLoop(reason)
+    pcall(self.importKeyFile, self, true)
     if self.syncing or not self:credentials() then return false end
     local now = os.time()
     local last = self.s.last_sync or 0
@@ -476,6 +478,116 @@ function OrbitLoop:downloadDir()
 end
 
 -- Login for the KOReader catalog: this plugin's own, else the official BookOrbit plugin's.
+----------------------------------------------------------------------------------------------
+-- Setup file: drop orbitloop-key.txt on the device instead of typing the key
+----------------------------------------------------------------------------------------------
+
+local KEY_FILE_NAMES = { "orbitloop-key.txt", "orbitloop.txt", "bookorbit-key.txt" }
+
+-- A bare line is the API key. Lines like "server = ...", "username = ...", "password = ..."
+-- and "api_key = ..." fill in the login too.
+local function parseKeyFile(text)
+    local out = {}
+    text = (text or ""):gsub("^\239\187\191", "") -- strip a UTF-8 BOM some editors add
+    for raw in text:gmatch("[^\r\n]+") do
+        local line = trim(raw)
+        if line ~= "" and not line:match("^#") then
+            local k, v = line:match("^([%w_ ]-)%s*[=:]%s*(.+)$")
+            if k and not line:match("^https?://") then
+                k = trim(k):lower():gsub("[%s_-]", "")
+                v = trim(v)
+                if k == "apikey" or k == "key" then out.api_key = v
+                elseif k == "server" or k == "url" or k == "serverurl" then out.server_url = v
+                elseif k == "username" or k == "user" then out.username = v
+                elseif k == "password" or k == "pass" then out.password = v
+                end
+            elseif line:match("^https?://") then
+                out.server_url = out.server_url or line
+            elseif not out.api_key and not line:match("%s") then
+                out.api_key = line
+            end
+        end
+    end
+    return out
+end
+
+function OrbitLoop:keyFileDirs()
+    local dirs, seen = {}, {}
+    local function add(d)
+        if d and d ~= "" and not seen[d] and lfs.attributes(d, "mode") == "directory" then
+            seen[d] = true
+            table.insert(dirs, d)
+        end
+    end
+    add(DataStorage:getDataDir())
+    local home = self:homeDir()
+    add(home)
+    add(Device.home_dir)
+    for _i, root in ipairs({ home, Device.home_dir, "/sdcard", "/storage/emulated/0", "/mnt/onboard", "/mnt/us" }) do
+        if root then
+            add(root)
+            add(root .. "/Download")
+            add(root .. "/Downloads")
+        end
+    end
+    return dirs
+end
+
+function OrbitLoop:findKeyFile()
+    for _i, dir in ipairs(self:keyFileDirs()) do
+        for _j, name in ipairs(KEY_FILE_NAMES) do
+            local path = dir .. "/" .. name
+            if lfs.attributes(path, "mode") == "file" then return path end
+        end
+    end
+end
+
+-- Returns a short summary of what was loaded, or nil when there was no usable file.
+function OrbitLoop:importKeyFile(quiet)
+    local path = self:findKeyFile()
+    if not path then return nil end
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local data = parseKeyFile(f:read("*a"))
+    f:close()
+
+    local got = {}
+    if data.api_key and data.api_key ~= "" then
+        self.s.api_key = data.api_key
+        table.insert(got, _("API key"))
+    end
+    if data.server_url and data.username and data.password then
+        self.s.server_url = data.server_url
+        self.s.username = data.username
+        self.s.userkey = md5(data.password)
+        table.insert(got, _("login"))
+    elseif data.server_url then
+        self.s.server_url = data.server_url
+        table.insert(got, _("server address"))
+    end
+    if #got == 0 then
+        if not quiet then
+            UIManager:show(InfoMessage:new{ text = T(_("Found %1, but couldn't find an API key in it. Put just the key on the first line and try again."), path) })
+        end
+        return nil
+    end
+    self:save()
+
+    -- The file holds a secret, so don't leave it lying around.
+    local removed = os.remove(path)
+    if not removed then
+        local f2 = io.open(path, "wb")
+        if f2 then f2:write(""); f2:close() end
+    end
+
+    local summary = table.concat(got, _(" and "))
+    UIManager:show(InfoMessage:new{
+        text = T(_("Got your %1 from %2. I deleted the file so the key isn't left on the device."), summary, path:match("[^/]+$")),
+        timeout = quiet and 6 or nil,
+    })
+    return summary
+end
+
 function OrbitLoop:credentials()
     if self.s.server_url and self.s.username and self.s.userkey then
         return normalizeApiBase(self.s.server_url), self.s.username, self.s.userkey, "own"
@@ -863,6 +975,7 @@ end
 ----------------------------------------------------------------------------------------------
 
 function OrbitLoop:syncNow(automatic)
+    pcall(self.importKeyFile, self, true)
     if not self:credentials() then
         if not automatic then
             UIManager:show(InfoMessage:new{ text = _("Sign in first: open Tools → OrbitLoop → Server & login, or sign in with the official BookOrbit plugin.") })
@@ -1406,6 +1519,17 @@ function OrbitLoop:addToMainMenu(menu_items)
                         self.s.api_key = trim(v)
                         self:save()
                     end, _("Create one in BookOrbit: Settings → Account → API keys. Give it write access."))
+                end,
+            },
+            {
+                text = _("Load key from a file"),
+                keep_menu_open = true,
+                callback = function()
+                    if not self:importKeyFile(false) then
+                        UIManager:show(InfoMessage:new{
+                            text = _("No key file found yet.\n\nMake a text file called orbitloop-key.txt with your API key on the first line and put it in the koreader folder or the Download folder on this device. You can copy it over USB, BooxDrop, or download it in the browser.\n\nOrbitLoop picks it up here, when KOReader starts, and before each loop, then deletes it.\n\nYou can add your login too, one per line:\nserver = https://your-server\nusername = you\npassword = your password"),
+                        })
+                    end
                 end,
             },
             {

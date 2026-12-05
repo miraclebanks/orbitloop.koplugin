@@ -27,6 +27,27 @@ Open **Tools → OrbitLoop**:
 4. **Into KOReader from:** the collection that loops into KOReader (for example "On my Boox"). "Whole library" works too, but brings over everything.
 5. Tap **Loop now**.
 
+### Skip the typing: use a key file
+
+Typing a long API key on an e-reader is painful. Instead, make a plain text file called `orbitloop-key.txt` with the key on the first line:
+
+```
+bo_your_api_key_here
+```
+
+Put it in the `koreader` folder or the `Download` folder on the device by USB cable, BooxDrop/Send2Boox, or a browser download. OrbitLoop picks it up when KOReader starts, before each loop, or when you tap **Tools → OrbitLoop → Load key from a file**. Then it **deletes the file** so the key isn't left lying around.
+
+To set up the whole login at once, add one setting per line:
+
+```
+server = https://your-bookorbit-server
+username = your KOReader username
+password = your KOReader password
+api_key = bo_your_api_key_here
+```
+
+The password is saved as a hash, the same way the login screen saves it.
+
 Optional: KOReader library folders (default: KOReader's home folder), download folder (default: `BookOrbit` inside the home folder), file types (default: `epub`) and ask before uploading (on by default).
 
 ## Automatic loop

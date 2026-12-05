@@ -340,5 +340,23 @@ lua.execute(rb"""
 local m = Plugin._test_merge and Plugin._test_merge() or nil
 """)
 lua.execute(b'p2.s.match_mode = nil')
+
+# --- key file: drop orbitloop-key.txt instead of typing the key ---
+os.makedirs(os.path.join(HOME, "Download"), exist_ok=True)
+kf = os.path.join(HOME, "Download", "orbitloop-key.txt")
+with open(kf, "w") as f: f.write("﻿  bo_fromfile_123  \n")
+lua.execute(b'p2.s.api_key = nil; GOT = p2:importKeyFile(false); KMSG = shown[#shown].text')
+assert lua.eval("p2.s.api_key") == b"bo_fromfile_123", lua.eval("p2.s.api_key")
+assert not os.path.exists(kf), "key file deleted after import"
+print("key file:", lua.globals()[b"KMSG"].decode())
+# full login in the file, picked up automatically before a loop
+with open(os.path.join(HOME, "orbitloop-key.txt"), "w") as f:
+    f.write("# my bookorbit\nserver = https://mirsbooks.site\nusername: mir\npassword = pw\napi_key = bo_second\n")
+lua.execute(b'p2:syncNow(false)')
+assert lua.eval("p2.s.api_key") == b"bo_second"
+assert lua.eval("p2.s.username") == b"mir" and lua.eval("p2.s.userkey") == lua.eval('py_md5("pw")')
+assert not os.path.exists(os.path.join(HOME, "orbitloop-key.txt"))
+# nothing there: menu says how to do it, no crash
+lua.execute(b'assert(p2:importKeyFile(false) == nil)')
 print("ALL CHECKS PASSED")
 shutil.rmtree(ROOT)
