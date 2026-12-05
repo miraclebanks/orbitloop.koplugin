@@ -198,6 +198,18 @@ stubs["rapidjson"] = { null = NULL, encode = function(t) return py_json_encode(t
 stubs["ffi/sha2"] = { md5 = function(s) return py_md5(s) end }
 stubs["gettext"] = function(s) return s end
 stubs["ffi/util"] = { template = function(s, ...) local a = {...} return (s:gsub("%%(%d)", function(n) return tostring(a[tonumber(n)]) end)) end }
+stubs["dump"] = function(v)
+  local function ser(x)
+    local t = type(x)
+    if t == "string" then return string.format("%q", x) end
+    if t == "number" or t == "boolean" then return tostring(x) end
+    if t ~= "table" then return "nil" end
+    local parts = {}
+    for k, y in pairs(x) do parts[#parts+1] = "[" .. ser(k) .. "]=" .. ser(y) end
+    return "{" .. table.concat(parts, ",") .. "}"
+  end
+  return ser(v)
+end
 stubs["apps/filemanager/filemanager"] = { instance = nil }
 function require(name) local m = stubs[name]; if m == nil then error("unstubbed require " .. name) end return m end
 G_reader_settings = { readSetting = function(_, k)
@@ -358,5 +370,48 @@ assert lua.eval("p2.s.username") == b"mir" and lua.eval("p2.s.userkey") == lua.e
 assert not os.path.exists(os.path.join(HOME, "orbitloop-key.txt"))
 # nothing there: menu says how to do it, no crash
 lua.execute(b'assert(p2:importKeyFile(false) == nil)')
+
+# --- automatic loops run in a background process and never block KOReader ---
+lua.execute(rb"""
+local fu = require("ffi/util")
+BG_CALLS = 0
+fu.runInSubProcess = function(fn) BG_CALLS = BG_CALLS + 1; PENDING_CHILD = fn; return 4242 end
+fu.isSubProcessDone = function(pid) return CHILD_DONE end
+p2.s.last_sync = 0
+CHILD_DONE = false
+scheduled = {}
+local before = #shown
+p2:syncNow(true)
+assert(BG_CALLS == 1, "automatic loop should use a background process")
+assert(#shown == before, "nothing shown while the background loop runs")
+assert(Plugin._bg and Plugin._bg.pid == 4242)
+-- a manual Loop now while it runs just says so
+p2:syncNow(false)
+assert(shown[#shown].text:find("background"), "manual loop while busy")
+-- poll before the child finishes: reschedules itself
+local poll = scheduled[#scheduled].fn
+scheduled = {}
+poll()
+assert(#scheduled == 1, "keeps polling")
+-- child does its work (in the real thing this is another process)
+PENDING_CHILD()
+CHILD_DONE = true
+scheduled[#scheduled].fn()
+assert(Plugin._bg == nil, "cleared after finishing")
+assert(p2.s.last_sync > 0, "loop recorded")
+BG_OK = true
+-- a child that dies without writing anything: friendly message, no crash
+fu.runInSubProcess = function(fn) return 4343 end
+CHILD_DONE = false
+scheduled = {}
+p2:syncNow(true)
+CHILD_DONE = true
+scheduled[#scheduled].fn()
+BG_FAIL = shown[#shown].text
+fu.runInSubProcess = nil
+""")
+assert lua.globals()[b"BG_OK"]
+print("background failure message:", lua.globals()[b"BG_FAIL"].decode()[:200])
+assert b"stopped before it finished" in lua.globals()[b"BG_FAIL"]
 print("ALL CHECKS PASSED")
 shutil.rmtree(ROOT)

@@ -39,7 +39,9 @@ local md5 = require("ffi/sha2").md5
 local _ = require("gettext")
 local T = require("ffi/util").template
 
-local PLUGIN_VERSION = "orbitloop-1.4.0" -- keep in step with _meta.lua
+local BG_POLL = 2          -- seconds between checks on a background loop
+local BG_TIMEOUT = 30 * 60 -- give up on a background loop after this long
+local PLUGIN_VERSION = "orbitloop-1.4.1" -- keep in step with _meta.lua
 local SETTINGS_FILE = "orbitloop.lua"
 local MATCH_BATCH = 500
 local MANIFEST_PAGE = 100
@@ -362,7 +364,7 @@ function OrbitLoop:init()
     if not OrbitLoop.started_once then
         OrbitLoop.started_once = true
         if self.s.sync_on_start then
-            UIManager:scheduleIn(15, function() self:autoLoop("start") end)
+            UIManager:scheduleIn(20, function() (OrbitLoop._instance or self):autoLoop("start") end)
         end
     end
     self:scheduleNext()
@@ -974,6 +976,159 @@ end
 -- Sync
 ----------------------------------------------------------------------------------------------
 
+local function newReport(automatic)
+    return {
+        automatic = automatic, downloaded = 0, already_here = 0, same_title_here = 0, same_title_there = 0, uploaded = 0, already_there = 0,
+        possible_dupes = {}, problems = {}, problem_index = {}, pairs = {},
+        renamed = 0, updated_there = 0,
+    }
+end
+
+-- Copy a table keeping only plain values, so it can be written to a file and read back.
+local function plainCopy(v, depth)
+    depth = depth or 0
+    local t = type(v)
+    if t == "string" or t == "number" or t == "boolean" then return v end
+    if t ~= "table" or depth > 12 then return nil end
+    local out = {}
+    for k, x in pairs(v) do
+        local kt = type(k)
+        if kt == "string" or kt == "number" then out[k] = plainCopy(x, depth + 1) end
+    end
+    return out
+end
+
+-- The slow part of a loop: fingerprint local books, bring books in, send books out.
+-- No pop-ups in here, so it can run in a background process.
+function OrbitLoop:loopWork(report)
+    if self:progress(_("Scanning your KOReader library…")) == false then error("cancelled") end
+    local files = self:scanLocal()
+    local local_hashes = {}
+    for i, f in ipairs(files) do
+        if i % 25 == 0 and self:progress(T(_("Fingerprinting books… %1 / %2"), i, #files)) == false then
+            error("cancelled")
+        end
+        f.hash = self:hashOf(f)
+        if f.hash then local_hashes[f.hash] = f.path end
+    end
+    self:save()
+
+    local dl_prefix = self:downloadDir() .. "/"
+    local local_titles = newTitleIndex()
+    for _i, f in ipairs(files) do
+        if f.path:sub(1, #dl_prefix) ~= dl_prefix then
+            for _j, t in ipairs(titlesForFile(f.path, f.name)) do indexAdd(local_titles, t, f.path) end
+        end
+    end
+
+    local pulled, perr = self:pull(local_hashes, report, local_titles)
+    if not pulled then error(perr) end
+
+    local pushed, uerr = self:push(files, report)
+    if not pushed then error(uerr) end
+end
+
+-- Wrap up a loop in the main process: rename/match books, save, refresh, tell the user.
+function OrbitLoop:finishLoop(report, ok, err)
+    if ok then
+        local rok, rerr = pcall(self.reconcilePairs, self, report)
+        if not rok then ok, err = false, rerr end
+    end
+    if ok then self.s.last_sync = os.time() end
+    self:save()
+    self:scheduleNext()
+
+    local FileManager = require("apps/filemanager/filemanager")
+    if (report.downloaded > 0 or report.renamed > 0) and FileManager.instance then FileManager.instance:onRefresh() end
+
+    if not ok then
+        local msg = tostring(err):gsub("^.-:%d+: ", "")
+        if msg == "cancelled" then return end
+        if msg ~= "handled" then
+            if addProblem(report, msg) then report.stopped_early = true end
+        end
+    end
+    if report.automatic and #report.problems == 0 and report.downloaded == 0 and report.uploaded == 0
+            and report.renamed == 0 and report.updated_there == 0 and not report.upload_declined then
+        return
+    end
+    self:showReport(report)
+end
+
+function OrbitLoop:bgResultPath()
+    return DataStorage:getSettingsDir() .. "/orbitloop-background.lua"
+end
+
+-- Automatic loops run in a separate process so KOReader keeps drawing and responding.
+-- Returns false when a background process can't be started (the caller falls back).
+function OrbitLoop:startBackgroundLoop()
+    local ok_ffi, ffiutil = pcall(require, "ffi/util")
+    local ok_dump, dump = pcall(require, "dump")
+    if not ok_ffi or not ok_dump or type(ffiutil.runInSubProcess) ~= "function" then return false end
+
+    local result_path = self:bgResultPath()
+    os.remove(result_path)
+    self:deviceId() -- make sure it's saved here, not only in the child
+    local report = newReport(true)
+
+    local worker = setmetatable({ quiet = true, save = function() end }, { __index = self })
+    local pid = ffiutil.runInSubProcess(function()
+        local wok, werr = pcall(worker.loopWork, worker, report)
+        local result = {
+            ok = wok, err = (not wok) and tostring(werr) or nil,
+            report = plainCopy(report),
+            hash_cache = plainCopy(worker.s.hash_cache),
+            uploaded = plainCopy(worker.s.uploaded),
+        }
+        local tmp = result_path .. ".part"
+        local f = io.open(tmp, "wb")
+        if f then
+            f:write("return ", dump(result))
+            f:close()
+            os.rename(tmp, result_path)
+        end
+    end)
+    if not pid then return false end
+
+    OrbitLoop._bg = { pid = pid, started = os.time() }
+    self.syncing = true
+    local function poll()
+        local inst = OrbitLoop._instance or self
+        local done = ffiutil.isSubProcessDone and ffiutil.isSubProcessDone(pid)
+        if not done then
+            if os.time() - OrbitLoop._bg.started > BG_TIMEOUT then
+                if ffiutil.terminateSubProcess then pcall(ffiutil.terminateSubProcess, pid) end
+            else
+                UIManager:scheduleIn(BG_POLL, poll)
+                return
+            end
+        end
+        OrbitLoop._bg = nil
+        self.syncing = false
+        inst.syncing = false
+        local loader = loadfile(result_path)
+        os.remove(result_path)
+        local rok, result = false, nil
+        if loader then rok, result = pcall(loader) end
+        if not rok or type(result) ~= "table" or type(result.report) ~= "table" then
+            inst:scheduleNext()
+            UIManager:show(InfoMessage:new{
+                text = _("The automatic loop stopped before it finished. Nothing was lost; tap Loop now to try again."),
+                timeout = 6,
+            })
+            return
+        end
+        -- merge what the background process learned
+        for k, v in pairs(result.hash_cache or {}) do inst.s.hash_cache[k] = v end
+        for k, v in pairs(result.uploaded or {}) do inst.s.uploaded[k] = v end
+        local rep = result.report
+        for k, v in pairs(newReport(true)) do if rep[k] == nil then rep[k] = v end end
+        inst:finishLoop(rep, result.ok, result.err)
+    end
+    UIManager:scheduleIn(BG_POLL, poll)
+    return true
+end
+
 function OrbitLoop:syncNow(automatic)
     pcall(self.importKeyFile, self, true)
     if not self:credentials() then
@@ -982,67 +1137,24 @@ function OrbitLoop:syncNow(automatic)
         end
         return
     end
+    if OrbitLoop._bg then
+        if not automatic then
+            UIManager:show(InfoMessage:new{ text = _("A loop is already running in the background. I'll let you know when it's done."), timeout = 4 })
+        end
+        return
+    end
     if self.syncing then return end
     NetworkMgr:runWhenOnline(function()
+        if automatic and self:startBackgroundLoop() then return end
         self.syncing = true
         self.quiet = automatic and true or false
         Trapper:wrap(function()
-            local report = {
-                automatic = automatic, downloaded = 0, already_here = 0, same_title_here = 0, same_title_there = 0, uploaded = 0, already_there = 0,
-                possible_dupes = {}, problems = {}, problem_index = {}, pairs = {},
-                renamed = 0, updated_there = 0,
-            }
-            local ok, err = pcall(function()
-                if self:progress(_("Scanning your KOReader library…")) == false then error("cancelled") end
-                local files = self:scanLocal()
-                local local_hashes = {}
-                for i, f in ipairs(files) do
-                    if i % 25 == 0 and self:progress(T(_("Fingerprinting books… %1 / %2"), i, #files)) == false then
-                        error("cancelled")
-                    end
-                    f.hash = self:hashOf(f)
-                    if f.hash then local_hashes[f.hash] = f.path end
-                end
-                self:save()
-
-                local dl_prefix = self:downloadDir() .. "/"
-                local local_titles = newTitleIndex()
-                for _i, f in ipairs(files) do
-                    if f.path:sub(1, #dl_prefix) ~= dl_prefix then
-                        for _j, t in ipairs(titlesForFile(f.path, f.name)) do indexAdd(local_titles, t, f.path) end
-                    end
-                end
-
-                local pulled, perr = self:pull(local_hashes, report, local_titles)
-                if not pulled then error(perr) end
-
-                local pushed, uerr = self:push(files, report)
-                if not pushed then error(uerr) end
-
-                self:reconcilePairs(report)
-            end)
-            if ok then self.s.last_sync = os.time() end
-            self:save()
+            local report = newReport(automatic)
+            local ok, err = pcall(self.loopWork, self, report)
             Trapper:reset()
             self.syncing = false
             self.quiet = false
-            self:scheduleNext()
-
-            local FileManager = require("apps/filemanager/filemanager")
-            if report.downloaded > 0 and FileManager.instance then FileManager.instance:onRefresh() end
-
-            if not ok then
-                local msg = tostring(err):gsub("^.-:%d+: ", "")
-                if msg == "cancelled" then return end
-                if msg ~= "handled" then
-                    if addProblem(report, msg) then report.stopped_early = true end
-                end
-            end
-            if automatic and #report.problems == 0 and report.downloaded == 0 and report.uploaded == 0
-                    and not report.upload_declined then
-                return
-            end
-            self:showReport(report)
+            self:finishLoop(report, ok, err)
         end)
     end)
 end
