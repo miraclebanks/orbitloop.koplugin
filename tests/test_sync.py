@@ -494,5 +494,13 @@ assert b"What went wrong" not in lua.globals()[b"UNF"]
 # turned off: finished books flow again
 lua.execute(rb"""p3.s.unfinished_in = nil; p3:syncNow(false)""")
 assert os.path.exists(os.path.join(dl, "Done Book.epub")), "with the option off, finished books come over"
+
+# --- _meta.lua must be valid and match the version in main.lua ---
+import re as _re
+_meta = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_meta.lua")).read()
+_mv = _re.search(r'version = "([\d.]+)"', _meta)
+_pv = _re.search(r'PLUGIN_VERSION = "orbitloop-([\d.]+)"', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "main.lua")).read())
+assert _mv and _pv and _mv.group(1) == _pv.group(1), "_meta.lua missing or version mismatch"
+assert 'name = "orbitloop"' in _meta
 print("ALL CHECKS PASSED")
 shutil.rmtree(ROOT)

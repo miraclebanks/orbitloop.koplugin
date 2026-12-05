@@ -17,6 +17,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.release.tag_name }}
+      - name: Check the plugin files
+        run: |
+          tag="${{ github.event.release.tag_name }}"
+          want="${tag#v}"
+          grep -q "version = \"$want\"" _meta.lua || { echo "_meta.lua is missing or doesn't say version $want"; exit 1; }
+          grep -q "PLUGIN_VERSION = \"orbitloop-$want\"" main.lua || { echo "main.lua PLUGIN_VERSION isn't $want"; exit 1; }
+          pip install lupa >/dev/null && python3 tests/test_sync.py
       - name: Build plugin zip
         run: |
           mkdir -p build/orbitloop.koplugin
