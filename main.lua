@@ -16,6 +16,7 @@ Reading progress, highlights and ratings are left to the official BookOrbit plug
 local DataStorage = require("datastorage")
 local Device = require("device")
 local InfoMessage = require("ui/widget/infomessage")
+local TextViewer = require("ui/widget/textviewer")
 local InputDialog = require("ui/widget/inputdialog")
 local MultiInputDialog = require("ui/widget/multiinputdialog")
 local ButtonDialog = require("ui/widget/buttondialog")
@@ -37,7 +38,7 @@ local md5 = require("ffi/sha2").md5
 local _ = require("gettext")
 local T = require("ffi/util").template
 
-local PLUGIN_VERSION = "orbitloop-1.1.0" -- keep in step with _meta.lua
+local PLUGIN_VERSION = "orbitloop-1.1.1" -- keep in step with _meta.lua
 local SETTINGS_FILE = "orbitloop.lua"
 local MATCH_BATCH = 500
 local MANIFEST_PAGE = 100
@@ -143,10 +144,74 @@ local function errorText(code, body)
     if type(msg) == "table" then msg = table.concat(msg, ", ") end
     if type(code) == "number" then
         if code == 401 then return _("login was rejected (check username, password or API key)") end
-        if code == 403 then return msg and tostring(msg) or _("not allowed (check the API key has write access)") end
+        if code == 403 then return "not allowed" .. (msg and (": " .. tostring(msg)) or "") end
         return T(_("server error %1%2"), code, msg and (": " .. tostring(msg)) or "")
     end
     return tostring(code or _("network error"))
+end
+
+-- Turns a technical error into a plain-language explanation. Returns a grouping key, the
+-- sentence to show, and whether the problem means the connection is gone (stop the loop).
+local NETWORK_PATTERNS = {
+    "no address associated", "host not found", "name or service not known", "nodename nor servname",
+    "name resolution", "network is unreachable", "no route to host", "connection refused",
+    "connection reset", "connection abort", "broken pipe", "timeout", "timed out", "closed",
+    "network error", "ssl", "handshake",
+}
+
+local function friendlyError(raw)
+    local low = tostring(raw or ""):lower()
+    for _i, pat in ipairs(NETWORK_PATTERNS) do
+        if low:find(pat, 1, true) then
+            return "network", _("I couldn't reach your BookOrbit server. Usually that means Wi-Fi dropped or the device went to sleep partway through. Make sure Wi-Fi is on, then tap Loop now and I'll pick up where I left off."), true
+        end
+    end
+    if low:find("login was rejected", 1, true) or low:find("not signed in", 1, true) then
+        return "login", _("BookOrbit didn't accept the login. Check your username and password under Server & login."), true
+    end
+    if low:find("no api key", 1, true) then
+        return "apikey", _("To send books to BookOrbit, add an API key under API key for uploads."), false
+    end
+    if low:find("not allowed", 1, true) then
+        return "forbidden", _("BookOrbit wouldn't take the upload. Make sure your API key has write access and is allowed to upload to this library."), false
+    end
+    local code = low:match("server error (%d+)")
+    if code == "404" then
+        return "notfound", _("Your BookOrbit server didn't recognize the request. Double-check the server address under Server & login."), true
+    end
+    if code and tonumber(code) >= 500 then
+        return "server", T(_("Your BookOrbit server ran into a problem (error %1). It might still be starting up, so give it a few minutes and try again."), code), true
+    end
+    if code == "413" then
+        return "toobig", _("A book was too big for your server to accept."), false
+    end
+    if low:find("incomplete", 1, true) then
+        return "incomplete", _("A download got cut off before it finished. It'll try again next time."), false
+    end
+    if low:find("can't create folder", 1, true) or low:find("can't write", 1, true) or low:find("can't save", 1, true) then
+        return "disk", _("I couldn't save a book on this device. Check there's free space."), false
+    end
+    if low:find("can't read", 1, true) then
+        return "read", _("I couldn't open a book file on this device to send it."), false
+    end
+    return "other:" .. low, T(_("Something unexpected happened: %1"), tostring(raw)), false
+end
+
+-- Group problems so the same issue shows once, with the books it affected.
+local function addProblem(report, raw, book)
+    local key, sentence, fatal = friendlyError(raw)
+    local entry = report.problem_index[key]
+    if not entry then
+        entry = { sentence = sentence, books = {}, hide_books = (key == "network" or key == "login" or key == "apikey") }
+        report.problem_index[key] = entry
+        table.insert(report.problems, entry)
+    end
+    if book and book ~= "" then table.insert(entry.books, book) end
+    return fatal
+end
+
+local function plural(n, one, many)
+    return n == 1 and T(one, n) or T(many, n)
 end
 
 ----------------------------------------------------------------------------------------------
@@ -501,7 +566,10 @@ function OrbitLoop:pull(local_hashes, report)
                             if h then local_hashes[h] = target end
                         end
                     else
-                        table.insert(report.errors, T(_("Download %1: %2"), item.title or "?", err))
+                        if addProblem(report, err, item.title) then
+                            report.stopped_early = true
+                            return nil, "handled"
+                        end
                     end
                 end
             end
@@ -643,7 +711,11 @@ function OrbitLoop:push(local_files, report)
             report.uploaded = report.uploaded + 1
             self.s.uploaded[f.hash] = true
         else
-            table.insert(report.errors, T(_("Upload %1: %2"), f.name, uerr))
+            if addProblem(report, uerr, f.name) then
+                report.stopped_early = true
+                self:save()
+                return nil, "handled"
+            end
         end
         self:save()
     end
@@ -668,7 +740,7 @@ function OrbitLoop:syncNow(automatic)
         Trapper:wrap(function()
             local report = {
                 automatic = automatic, downloaded = 0, already_here = 0, uploaded = 0, already_there = 0,
-                possible_dupes = {}, errors = {},
+                possible_dupes = {}, problems = {}, problem_index = {},
             }
             local ok, err = pcall(function()
                 if self:progress(_("Scanning your KOReader library…")) == false then error("cancelled") end
@@ -702,45 +774,97 @@ function OrbitLoop:syncNow(automatic)
             if not ok then
                 local msg = tostring(err):gsub("^.-:%d+: ", "")
                 if msg == "cancelled" then return end
-                table.insert(report.errors, 1, msg)
+                if msg ~= "handled" then
+                    if addProblem(report, msg) then report.stopped_early = true end
+                end
             end
-            if automatic and #report.errors == 0 and report.downloaded == 0 and report.uploaded == 0
+            if automatic and #report.problems == 0 and report.downloaded == 0 and report.uploaded == 0
                     and not report.upload_declined then
                 return
             end
-            UIManager:show(InfoMessage:new{ text = self:reportText(report) })
+            self:showReport(report)
         end)
     end)
 end
 
+function OrbitLoop:reportTitle(r)
+    if #r.problems == 0 then return _("OrbitLoop: all done!") end
+    if r.stopped_early then return _("OrbitLoop stopped early") end
+    return _("OrbitLoop: done, with a hiccup")
+end
+
 function OrbitLoop:reportText(r)
-    local lines = { _("OrbitLoop finished") , "" }
+    local lines = {}
+    -- BookOrbit -> KOReader
     if r.pull_skipped then
-        table.insert(lines, _("BookOrbit → KOReader: off (choose a collection to turn on)"))
-    else
-        table.insert(lines, T(_("Into KOReader: %1   (already there: %2)"), r.downloaded, r.already_here))
+        table.insert(lines, _("Bringing books into KOReader is off. Pick a collection under \"Into KOReader from\" to turn it on."))
+    elseif r.downloaded > 0 then
+        table.insert(lines, plural(r.downloaded, _("%1 book came into KOReader."), _("%1 books came into KOReader."))
+            .. (r.already_here > 0 and (" " .. plural(r.already_here, _("(%1 was already here.)"), _("(%1 were already here.)"))) or ""))
+    elseif not r.stopped_early then
+        table.insert(lines, _("KOReader already has everything from your collection."))
     end
+    -- KOReader -> BookOrbit
     if r.push_skipped then
-        table.insert(lines, _("KOReader → BookOrbit: off (set an API key and a library to turn on)"))
+        table.insert(lines, _("Sending books to BookOrbit is off. Add an API key and pick a library to turn it on."))
+    elseif r.uploaded > 0 then
+        table.insert(lines, plural(r.uploaded, _("%1 book went up to BookOrbit."), _("%1 books went up to BookOrbit.")))
+    elseif r.upload_declined then
+        -- covered below
+    elseif r.stopped_early then
+        table.insert(lines, _("I didn't get to sending books to BookOrbit this time."))
     else
-        table.insert(lines, T(_("Into BookOrbit: %1"), r.uploaded))
-        if r.already_there > 0 then table.insert(lines, T(_("Already in BookOrbit: %1"), r.already_there)) end
-        if r.upload_declined then
-            table.insert(lines, T(_("Waiting to go to BookOrbit: %1 (tap Loop now to review)"), r.upload_declined))
-        end
+        table.insert(lines, _("BookOrbit already has every book from this device."))
     end
+    if r.already_there > 0 then
+        table.insert(lines, plural(r.already_there, _("%1 book was already in BookOrbit."), _("%1 books were already in BookOrbit.")))
+    end
+    if r.upload_declined then
+        table.insert(lines, plural(r.upload_declined,
+            _("%1 new book is waiting to go to BookOrbit. Tap Loop now to look it over."),
+            _("%1 new books are waiting to go to BookOrbit. Tap Loop now to look them over.")))
+    end
+
     if #r.possible_dupes > 0 then
         table.insert(lines, "")
-        table.insert(lines, T(_("Not uploaded, BookOrbit has a book with the same title (%1):"), #r.possible_dupes))
+        table.insert(lines, plural(#r.possible_dupes,
+            _("I held back %1 book because BookOrbit already has one with the same title (probably another edition):"),
+            _("I held back %1 books because BookOrbit already has ones with the same titles (probably other editions):")))
         for i = 1, math.min(#r.possible_dupes, 8) do table.insert(lines, "• " .. r.possible_dupes[i]) end
         if #r.possible_dupes > 8 then table.insert(lines, T(_("…and %1 more"), #r.possible_dupes - 8)) end
     end
-    if #r.errors > 0 then
+
+    if #r.problems > 0 then
         table.insert(lines, "")
-        table.insert(lines, _("Problems:"))
-        for i = 1, math.min(#r.errors, 6) do table.insert(lines, "• " .. r.errors[i]) end
+        table.insert(lines, #r.problems == 1 and _("What went wrong:") or _("What went wrong:"))
+        for _i, p in ipairs(r.problems) do
+            local line = "• " .. p.sentence
+            local n = #p.books
+            if n > 0 and not p.hide_books then
+                local shown = {}
+                for j = 1, math.min(n, 3) do shown[j] = p.books[j] end
+                local who = table.concat(shown, ", ")
+                if n > 3 then who = T(_("%1 and %2 more"), who, n - 3) end
+                line = line .. "\n   " .. T(_("Affected: %1"), who)
+            end
+            table.insert(lines, line)
+        end
     end
     return table.concat(lines, "\n")
+end
+
+function OrbitLoop:showReport(r)
+    local text = self:reportText(r)
+    local _n, line_count = text:gsub("\n", "")
+    if #r.problems == 0 and #r.possible_dupes == 0 and line_count < 6 then
+        UIManager:show(InfoMessage:new{
+            text = self:reportTitle(r) .. "\n\n" .. text,
+            timeout = r.automatic and 6 or nil,
+        })
+    else
+        -- Long or problem reports scroll and always have a Close button.
+        UIManager:show(TextViewer:new{ title = self:reportTitle(r), text = text })
+    end
 end
 
 ----------------------------------------------------------------------------------------------

@@ -33,6 +33,7 @@ HASH_Z = hashlib.md5()
 tmpz = os.path.join(ROOT, "z.bin"); write(tmpz, SERVER_ONLY); HASH_Z = partial_md5(tmpz)
 
 requests_log = []
+NETDROP = False
 uploads = []
 
 def server(method, url, headers, body):
@@ -51,7 +52,9 @@ def server(method, url, headers, body):
             items = [{"id": 9, "title": "Dune", "authors": ["Frank Herbert"], "files": []}] if q.lower().startswith("dune") else []
             return 200, json.dumps({"items": items, "hasNext": False, "nextCursor": None}).encode()
         assert "collectionId=7" in path
-        items = [
+        extra = [{"id": 30 + i, "title": "Lost Book %d" % i, "files": [{"id": 30 + i, "format": "epub", "fileHash": "f" * 31 + str(i), "sizeBytes": 10,
+                  "downloadUrl": "/api/v1/koreader/plugin/catalog/files/3%d/download" % i, "devicePath": "Lost/Lost %d.epub" % i}]} for i in range(5)] if NETDROP else []
+        items = extra + [
             {"id": 1, "title": "Book A", "files": [{"id": 11, "format": "epub", "fileHash": HASH_A, "sizeBytes": 5000,
               "downloadUrl": "/api/v1/koreader/plugin/catalog/files/11/download", "devicePath": "Author X/Book A.epub"}]},
             {"id": 2, "title": "Server Only", "files": [{"id": 22, "format": "epub", "fileHash": HASH_Z, "sizeBytes": len(SERVER_ONLY),
@@ -60,6 +63,8 @@ def server(method, url, headers, body):
         return 200, json.dumps({"items": items, "hasNext": False, "nextCursor": None}).encode()
     if path.startswith("/api/v1/koreader/plugin/catalog/files/22/download"):
         return 200, SERVER_ONLY
+    if path.startswith("/api/v1/koreader/plugin/catalog/files/3"):
+        return b"NETDOWN", b""
     if path.startswith("/api/v1/libraries/3/upload"):
         assert headers.get("x-api-key") == "bo_testkey"
         assert int(headers["content-length"]) == len(body), (headers["content-length"], len(body))
@@ -132,6 +137,7 @@ stubs["datastorage"] = { getSettingsDir = function() return SETTINGS_DIR end, ge
 stubs["device"] = { model = "BooxGoColor7", home_dir = HOME }
 local function widget() return { new = function(self, o) o = o or {}; o.__w = true; return o end } end
 stubs["ui/widget/infomessage"] = { new = function(_, o) return o end }
+stubs["ui/widget/textviewer"] = { new = function(_, o) o.viewer = true; return o end }
 stubs["ui/widget/inputdialog"] = widget()
 stubs["ui/widget/multiinputdialog"] = widget()
 stubs["ui/widget/buttondialog"] = widget()
@@ -169,6 +175,7 @@ stubs["socket.http"] = { request = function(req)
     local body = nil
     if req.source then local parts = {} while true do local c = req.source() if not c then break end parts[#parts+1] = c end body = table.concat(parts) end
     local code, resp = py_request(req.method, req.url, req.headers, body)
+    if code == "NETDOWN" then return nil, "No address associated with hostname" end
     req.sink(resp); req.sink(nil)
     return 1, code, {}, "HTTP"
   end }
@@ -233,7 +240,7 @@ p2 = p
 ''')
 print("----- automatic loop report -----")
 print((lua.globals()[b"AUTO_REPORT"] or b"").decode())
-assert b"Waiting to go to BookOrbit: 1" in lua.globals()[b"AUTO_REPORT"]
+assert b"1 new book is waiting to go to BookOrbit" in lua.globals()[b"AUTO_REPORT"]
 assert lua.globals()[b"SCHED_NOT_DUE"] is False and lua.globals()[b"SCHED_DUE"] is True and lua.globals()[b"WAKE_TOO_SOON"] is False
 print("schedule: not due -> skipped, due -> ran, wake right after -> skipped")
 print("----- report shown to user -----")
@@ -255,5 +262,16 @@ lua.execute(b"p2:syncNow(false); REPORT2 = shown[#shown].text")
 print("----- second run -----")
 print((lua.globals()[b"REPORT2"] or b"").decode())
 assert uploads == [], uploads
+# Wi-Fi drops mid-loop: stop early, one friendly grouped message, scrollable report with Close
+NETDROP = True
+lua.execute(b"p2:syncNow(false); NET = shown[#shown]")
+net = lua.globals()[b"NET"]
+text = net[b"text"].decode(); title = net[b"title"].decode()
+print("----- connection dropped -----"); print(title); print(text)
+assert net[b"viewer"] is True, "long/problem reports must be scrollable"
+assert title == "OrbitLoop stopped early"
+assert text.count("couldn't reach your BookOrbit server") == 1
+assert "No address associated" not in text
+assert "Lost Book" not in text  # connection problems don't list books
 print("ALL CHECKS PASSED")
 shutil.rmtree(ROOT)
