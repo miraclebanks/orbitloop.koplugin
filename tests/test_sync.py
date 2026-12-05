@@ -1,5 +1,6 @@
 """Runs the plugin's sync against a fake BookOrbit server, with KOReader modules stubbed."""
-import hashlib, json, os, shutil, tempfile
+import hashlib, json, os, shutil, tempfile, time
+os.environ["TZ"] = "UTC"; time.tzset()
 from lupa import LuaRuntime
 
 ROOT = tempfile.mkdtemp()
@@ -170,6 +171,7 @@ stubs["ui/widget/textviewer"] = { new = function(_, o) o.viewer = true; return o
 stubs["ui/widget/inputdialog"] = widget()
 stubs["ui/widget/multiinputdialog"] = widget()
 stubs["ui/widget/buttondialog"] = widget()
+stubs["ui/widget/datetimewidget"] = { new = function(_, o) o.datetime = true; return o end }
 stubs["ui/widget/confirmbox"] = { new = function(_, o) o.confirm = true; return o end }
 SAVED = {}
 stubs["luasettings"] = { open = function(_, path) local s = { data = SAVED[path] or {} }; function s:flush() SAVED[path] = self.data end; return s end }
@@ -258,15 +260,21 @@ p.s.api_key = "bo_testkey"
 p.s.upload_library_id = 3; p.s.upload_library_name = "epubs"
 p.s.download_collection_id = 7; p.s.download_collection_name = "On my Boox"
 local menu = {}; p:addToMainMenu(menu)
-assert(#menu.orbitloop.sub_item_table >= 10)
-for _, item in ipairs(menu.orbitloop.sub_item_table) do
-  if item.text_func then item.text_func() end
-  if item.sub_item_table_func then
-    local sub = item.sub_item_table_func()
-    assert(#sub >= 5, "submenu")
-    for _, s in ipairs(sub) do if s.text_func then s.text_func() end end
+assert(#menu.orbitloop.sub_item_table == 6, "top level: loop now, what, when, folders, account, clean-up")
+MENU_ROWS = 0
+local function walk(list, depth)
+  assert(depth < 6, "menu too deep")
+  for _, item in ipairs(list) do
+    MENU_ROWS = MENU_ROWS + 1
+    if item.text_func then assert(type(item.text_func()) == "string", "text_func") end
+    if item.checked_func then item.checked_func() end
+    if item.enabled_func then item.enabled_func() end
+    local sub = item.sub_item_table or (item.sub_item_table_func and item.sub_item_table_func())
+    if sub then walk(sub, depth + 1) end
   end
 end
+walk(menu.orbitloop.sub_item_table, 0)
+assert(MENU_ROWS > 40, "walked " .. MENU_ROWS)
 -- 1) automatic loop with "ask before uploading" on: brings books in, holds uploads, asks nothing
 p:syncNow(true)
 AUTO_REPORT = shown[#shown].text
@@ -276,7 +284,7 @@ assert(p.s.last_sync, "last_sync recorded")
 p:syncNow(false)
 REPORT = shown[#shown].text
 -- 3) schedule logic
-p.s.sync_interval = 3600
+p.s.schedule = { mode = "1h" }
 p.s.last_sync = os.time()
 SCHED_NOT_DUE = p:autoLoop("schedule")
 p.s.last_sync = os.time() - 4000
@@ -285,7 +293,7 @@ SCHED_DUE = p:autoLoop("schedule")
 -- wake right after a loop is ignored (5 minute gap)
 p.s.sync_on_wake = true
 WAKE_TOO_SOON = p:autoLoop("wake")
-p.s.sync_interval = nil
+p.s.schedule = { mode = "off" }
 p2 = p
 ''')
 print("----- automatic loop report -----")
@@ -528,5 +536,139 @@ for _, t in ipairs(seen) do if t:find("left") then found = true end end
 assert(found, "no estimate in: " .. table.concat(seen, " || "))
 sock.gettime = nil
 """)
+
+# --- schedule: set times, days, months, catch-up, migration, menus ---
+lua.execute(rb"""
+local find = Plugin._findSlot
+local function at(y, mo, d, h, mi) return os.time{ year = y, month = mo, day = d, hour = h, min = mi or 0, sec = 0 } end
+local function same(a, b, what) assert(a == b, what .. ": got " .. tostring(a and os.date("!%Y-%m-%d %H:%M", a)) .. " want " .. os.date("!%Y-%m-%d %H:%M", b)) end
+-- Daily, two times (Mon Dec 1 2025)
+local daily = { mode = "daily", times = { { h = 21, m = 0 }, { h = 8, m = 0 } } }
+same(find(daily, at(2025,12,1,10), 1), at(2025,12,1,21), "daily later today")
+same(find(daily, at(2025,12,1,22), 1), at(2025,12,2,8), "daily next morning")
+same(find(daily, at(2025,12,1,21), 1), at(2025,12,2,8), "exactly on a slot -> next one")
+same(find(daily, at(2025,12,1,10), -1), at(2025,12,1,8), "previous slot")
+same(find(daily, at(2025,12,1,7), -1), at(2025,11,30,21), "previous slot yesterday")
+-- Weekly: Sun + Wed at 9:00
+local weekly = { mode = "weekly", times = { { h = 9, m = 0 } }, days = { 1, 4 } }
+same(find(weekly, at(2025,12,4,12), 1), at(2025,12,7,9), "Thu -> Sun")
+same(find(weekly, at(2025,12,7,10), 1), at(2025,12,10,9), "Sun after -> Wed")
+same(find(weekly, at(2025,12,27,10), 1), at(2025,12,28,9), "Sat -> Sun across month")
+-- Monthly
+local m1 = { mode = "monthly", times = { { h = 21, m = 0 } }, mday = 1 }
+same(find(m1, at(2025,12,15,12), 1), at(2026,1,1,21), "1st across year")
+local mlast = { mode = "monthly", times = { { h = 21, m = 0 } }, mday = "last" }
+same(find(mlast, at(2026,2,10,12), 1), at(2026,2,28,21), "last day of February")
+same(find(mlast, at(2026,2,28,22), 1), at(2026,3,31,21), "then March 31")
+same(find(mlast, at(2028,2,1,0), 1), at(2028,2,29,21), "leap year")
+local m28 = { mode = "monthly", times = { { h = 6, m = 30 }, { h = 18, m = 0 } }, mday = 28 }
+same(find(m28, at(2026,2,28,7), 1), at(2026,2,28,18), "two times on the 28th")
+
+-- due / catch-up on a plugin instance
+local q = setmetatable({}, { __index = Plugin }); q.ui = nil
+q.store = { flush = function() end }
+q.s = { schedule = { mode = "daily", times = { { h = 21, m = 0 } } }, last_sync = at(2025,12,1,21,5) }
+assert(q:scheduleDue(at(2025,12,2,21,30)) == true, "missed 21:00 -> due")
+assert(q:scheduleDue(at(2025,12,2,20,0)) == false, "before today's slot -> not due")
+q.s.last_sync = at(2025,11,20,9)
+q.s.schedule_changed = at(2025,12,2,21,10)
+assert(q:scheduleDue(at(2025,12,2,21,30)) == false, "changing the schedule doesn't trigger a catch-up")
+assert(q:scheduleDue(at(2025,12,3,21,1)) == true, "next real slot does")
+q.s.schedule_changed = nil
+-- hour modes
+q.s.schedule = { mode = "6h" }; q.s.last_sync = at(2025,12,1,0)
+assert(q:scheduleDue(at(2025,12,1,5,59)) == false and q:scheduleDue(at(2025,12,1,6)) == true, "6h")
+assert(q:nextRunTime(at(2025,12,1,1)) == at(2025,12,1,6), "6h next")
+q.s.schedule = { mode = "off" }
+assert(q:nextRunTime() == nil and q:scheduleDue() == false, "off")
+
+-- summaries
+q.s.schedule = { mode = "weekly", times = { { h = 21, m = 0 }, { h = 8, m = 0 } }, days = { 2, 3, 4, 5, 6 } }
+SUM1 = q:scheduleSummary()
+q.s.schedule = { mode = "monthly", times = { { h = 21, m = 0 } }, mday = "last" }
+SUM2 = q:scheduleSummary()
+q.s.schedule = { mode = "weekly", times = { { h = 9, m = 0 } }, days = { 1 } }
+SUM3 = q:scheduleSummary()
+q.s.schedule = { mode = "12h" }
+SUM4 = q:scheduleSummary()
+
+-- migration from the old single interval
+q.s = { sync_interval = 86400, last_sync = at(2025,12,3,21,15) }
+q:migrateSchedule()
+assert(q.s.sync_interval == nil and q.s.schedule.mode == "daily", "daily migrated")
+assert(q.s.schedule.times[1].h == 21 and q.s.schedule.times[1].m == 15, "keeps last loop's time")
+q.s = { sync_interval = 7 * 86400, last_sync = at(2025,12,3,21,15) }
+q:migrateSchedule()
+assert(q.s.schedule.mode == "weekly" and q.s.schedule.days[1] == 4, "weekly on Wednesday")
+q.s = { sync_interval = 6 * 3600 }
+q:migrateSchedule()
+assert(q.s.schedule.mode == "6h", "6h migrated")
+
+-- When-to-loop menu: rows appear and hide with How often, times can be added/changed/removed
+q.s = { formats = { "epub" }, hash_cache = {}, uploaded = {}, server_has = {}, title_miss = {}, schedule = { mode = "off" } }
+local when = q:whenMenu()
+local function find_row(list, prefix)
+  for _, it in ipairs(list) do
+    local t = it.text_func and it.text_func() or it.text
+    if t and t:sub(1, #prefix) == prefix then return it end
+  end
+end
+assert(find_row(when, "Times") == nil, "no Times row when off")
+local how = find_row(when, "How often").sub_item_table
+for _, it in ipairs(how) do if it.text == "Weekly" then it.callback() end end
+assert(find_row(when, "Times") and find_row(when, "Days") and not find_row(when, "Day of month"), "weekly rows")
+how = find_row(when, "How often").sub_item_table
+for _, it in ipairs(how) do if it.text == "Monthly" then it.callback() end end
+assert(find_row(when, "Day of month") and not find_row(when, "Days:"), "monthly rows")
+-- add a time through the picker
+local times = find_row(when, "Times").sub_item_table_func()
+local add = find_row(times, "+ Add")
+local mark = #shown
+add.callback({ updateItems = function() end })
+local picker = shown[#shown]
+assert(picker.datetime, "time picker shown")
+picker.callback({ hour = 7, min = 45 })
+assert(#q.s.schedule.times == 2, "time added")
+assert(find_row(times, "7:45") or find_row(times, "07:45"), "times submenu refreshed")
+assert(find_row(when, "Times").text_func():find("7:45"), "parent row refreshed")
+-- change a time
+find_row(times, "7:45").callback({ updateItems = function() end })
+shown[#shown].callback({ hour = 6, min = 0 })
+assert(find_row(times, "6:00"), "time changed")
+-- remove it, then refuse to remove the last one
+find_row(times, "6:00").hold_callback({ updateItems = function() end })
+assert(#q.s.schedule.times == 1, "time removed")
+times[1].hold_callback({ updateItems = function() end })
+assert(#q.s.schedule.times == 1, "keeps the last time")
+-- days presets and toggles (weekly)
+how = find_row(when, "How often").sub_item_table
+for _, it in ipairs(how) do if it.text == "Weekly" then it.callback() end end
+local days = find_row(when, "Days").sub_item_table_func()
+find_row(days, "Weekdays").callback({ updateItems = function() end })
+assert(q:daysText() == "weekdays", q:daysText())
+find_row(days, "Saturday").callback({ updateItems = function() end })
+assert(#q.s.schedule.days == 6, "Saturday added")
+find_row(days, "Weekends").callback({ updateItems = function() end })
+find_row(days, "Sunday").callback({ updateItems = function() end })
+find_row(days, "Saturday").callback({ updateItems = function() end })
+assert(#q.s.schedule.days == 1, "keeps at least one day")
+NEXTTXT = find_row(when, "Next loop").text_func()
+""")
+for k in [b"SUM1", b"SUM2", b"SUM3", b"SUM4", b"NEXTTXT"]:
+    print(k.decode(), "->", lua.globals()[k].decode())
+assert lua.globals()[b"SUM1"] == b"weekdays at 8:00, 21:00"
+assert lua.globals()[b"SUM2"] == b"monthly on the last day at 21:00"
+assert lua.globals()[b"SUM3"] == b"Sunday at 9:00"
+assert lua.globals()[b"SUM4"] == b"every 12 hours"
+
+lua.execute(rb"""
+local orig = G_reader_settings.readSetting
+G_reader_settings.readSetting = function(self, k) if k == "twelve_hour_clock" then return true end return orig(self, k) end
+local q = setmetatable({ s = { schedule = { mode = "daily", times = { { h = 21, m = 0 }, { h = 0, m = 5 }, { h = 12, m = 30 } } } } }, { __index = Plugin })
+TWELVE = q:scheduleSummary()
+G_reader_settings.readSetting = orig
+""")
+print("12-hour ->", lua.globals()[b"TWELVE"].decode())
+assert lua.globals()[b"TWELVE"] == b"daily at 12:05 AM, 12:30 PM, 9:00 PM"
 print("ALL CHECKS PASSED")
 shutil.rmtree(ROOT)

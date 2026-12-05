@@ -42,20 +42,26 @@ local T = require("ffi/util").template
 local BG_POLL = 2          -- seconds between checks on a background loop
 local BG_TIMEOUT = 30 * 60 -- give up on a background loop after this long
 local TITLE_RECHECK = 7 * 24 * 3600 -- automatic loops re-ask BookOrbit about a title weekly
-local PLUGIN_VERSION = "orbitloop-1.5.1" -- keep in step with _meta.lua
+local PLUGIN_VERSION = "orbitloop-1.6.0" -- keep in step with _meta.lua
 local SETTINGS_FILE = "orbitloop.lua"
 local MATCH_BATCH = 500
 local MANIFEST_PAGE = 100
 local MAX_SCAN_DEPTH = 12
 local EVENT_GAP = 300 -- wake / Wi-Fi triggers loop at most once per 5 minutes
 local OFFLINE_RETRY = 900 -- a scheduled loop that found no Wi-Fi tries again in 15 minutes
-local INTERVALS = {
-    { 3600, _("Every hour") },
-    { 6 * 3600, _("Every 6 hours") },
-    { 12 * 3600, _("Every 12 hours") },
-    { 24 * 3600, _("Once a day") },
-    { 7 * 24 * 3600, _("Once a week") },
+-- "How often" choices. Hour modes repeat after the last loop; the rest run at set times.
+local SCHEDULE_MODES = {
+    { "off", _("Off") },
+    { "1h", _("Every hour"), 3600 },
+    { "6h", _("Every 6 hours"), 6 * 3600 },
+    { "12h", _("Every 12 hours"), 12 * 3600 },
+    { "daily", _("Daily") },
+    { "weekly", _("Weekly") },
+    { "monthly", _("Monthly") },
 }
+local WEEKDAYS = { _("Sun"), _("Mon"), _("Tue"), _("Wed"), _("Thu"), _("Fri"), _("Sat") } -- os.date wday order
+local WEEKDAYS_LONG = { _("Sunday"), _("Monday"), _("Tuesday"), _("Wednesday"), _("Thursday"), _("Friday"), _("Saturday") }
+local SLOT_SEARCH_DAYS = 400 -- far enough to find any monthly slot
 
 local OrbitLoop = WidgetContainer:extend{
     name = "orbitloop",
@@ -388,6 +394,7 @@ function OrbitLoop:init()
     self.s.uploaded = self.s.uploaded or {}
     self.s.server_has = self.s.server_has or {}
     self.s.title_miss = self.s.title_miss or {}
+    self:migrateSchedule()
     if self.s.ask_before_upload == nil then self.s.ask_before_upload = true end
     if self.ui and self.ui.menu then self.ui.menu:registerToMainMenu(self) end
     pcall(self.importKeyFile, self, true)
@@ -420,6 +427,208 @@ function OrbitLoop:onCloseWidget()
 end
 
 ----------------------------------------------------------------------------------------------
+-- Schedule
+----------------------------------------------------------------------------------------------
+
+local function scheduleMode(key)
+    for _i, m in ipairs(SCHEDULE_MODES) do
+        if m[1] == key then return m end
+    end
+    return SCHEDULE_MODES[1]
+end
+
+local function isTimedMode(mode)
+    return mode == "daily" or mode == "weekly" or mode == "monthly"
+end
+
+local function lastDayOfMonth(year, month)
+    return os.date("*t", os.time{ year = year, month = month + 1, day = 0, hour = 12 }).day
+end
+
+local function ordinal(n)
+    local suffix = "th"
+    if n % 100 < 11 or n % 100 > 13 then
+        suffix = ({ "st", "nd", "rd" })[n % 10] or "th"
+    end
+    return tostring(n) .. suffix
+end
+
+local function fmtTime(h, m)
+    if G_reader_settings and G_reader_settings.readSetting and G_reader_settings:readSetting("twelve_hour_clock") then
+        local hh = h % 12
+        if hh == 0 then hh = 12 end
+        return string.format("%d:%02d %s", hh, m, h < 12 and "AM" or "PM")
+    end
+    return string.format("%d:%02d", h, m)
+end
+
+local function sortedTimes(times)
+    local list = {}
+    for _i, t in ipairs(times or {}) do table.insert(list, { h = t.h, m = t.m }) end
+    table.sort(list, function(a, b) return a.h * 60 + a.m < b.h * 60 + b.m end)
+    return list
+end
+
+local function dayMatches(sch, t)
+    if sch.mode == "daily" then return true end
+    if sch.mode == "weekly" then
+        for _i, d in ipairs(sch.days or {}) do
+            if d == t.wday then return true end
+        end
+        return false
+    end
+    if sch.mode == "monthly" then
+        if sch.mday == "last" then return t.day == lastDayOfMonth(t.year, t.month) end
+        return t.day == (tonumber(sch.mday) or 1)
+    end
+    return false
+end
+
+-- The first set time strictly after `from` (direction 1), or the latest at or before it (-1).
+local function findSlot(sch, from, direction)
+    local times = sortedTimes(sch.times)
+    if #times == 0 then return nil end
+    if direction < 0 then
+        local rev = {}
+        for i = #times, 1, -1 do table.insert(rev, times[i]) end
+        times = rev
+    end
+    local d0 = os.date("*t", from)
+    for offset = 0, SLOT_SEARCH_DAYS do
+        local day = os.date("*t", os.time{ year = d0.year, month = d0.month, day = d0.day + offset * direction, hour = 12 })
+        if dayMatches(sch, day) then
+            for _i, t in ipairs(times) do
+                local ts = os.time{ year = day.year, month = day.month, day = day.day, hour = t.h, min = t.m, sec = 0 }
+                if (direction > 0 and ts > from) or (direction < 0 and ts <= from) then return ts end
+            end
+        end
+    end
+    return nil
+end
+OrbitLoop._findSlot = findSlot -- for tests
+
+function OrbitLoop:schedule()
+    local sch = self.s.schedule
+    if type(sch) ~= "table" then
+        sch = { mode = "off" }
+        self.s.schedule = sch
+    end
+    sch.mode = scheduleMode(sch.mode)[1]
+    if type(sch.times) ~= "table" or #sch.times == 0 then sch.times = { { h = 21, m = 0 } } end
+    if type(sch.days) ~= "table" or #sch.days == 0 then sch.days = { 1 } end
+    if sch.mday ~= "last" then sch.mday = math.max(1, math.min(28, tonumber(sch.mday) or 1)) end
+    return sch
+end
+
+-- Settings from before 1.6 used one interval in seconds.
+function OrbitLoop:migrateSchedule()
+    local old = self.s.sync_interval
+    if not old or self.s.schedule then return end
+    local ref = os.date("*t", self.s.last_sync or os.time())
+    local sch = { mode = "off", times = { { h = ref.hour, m = ref.min } }, days = { ref.wday }, mday = 1 }
+    if old <= 3600 then sch.mode = "1h"
+    elseif old <= 6 * 3600 then sch.mode = "6h"
+    elseif old <= 12 * 3600 then sch.mode = "12h"
+    elseif old <= 24 * 3600 then sch.mode = "daily"
+    else sch.mode = "weekly" end
+    self.s.schedule = sch
+    self.s.schedule_changed = os.time()
+    self.s.sync_interval = nil
+    self:save()
+end
+
+function OrbitLoop:scheduleOn()
+    return self:schedule().mode ~= "off"
+end
+
+-- When the next scheduled loop should run, or nil when scheduled loops are off.
+function OrbitLoop:nextRunTime(now)
+    now = now or os.time()
+    local sch = self:schedule()
+    local mode = scheduleMode(sch.mode)
+    if mode[3] then
+        return math.max(now, (self.s.last_sync or 0) + mode[3])
+    end
+    if isTimedMode(sch.mode) then return findSlot(sch, now, 1) end
+    return nil
+end
+
+-- Is a scheduled loop due (including one missed while asleep or offline)?
+function OrbitLoop:scheduleDue(now)
+    now = now or os.time()
+    local sch = self:schedule()
+    local mode = scheduleMode(sch.mode)
+    local last = self.s.last_sync or 0
+    if mode[3] then return now - last >= mode[3] end
+    if not isTimedMode(sch.mode) then return false end
+    local prev = findSlot(sch, now, -1)
+    if not prev then return false end
+    return prev > last and prev > (self.s.schedule_changed or 0)
+end
+
+function OrbitLoop:scheduleChanged()
+    self.s.schedule_changed = os.time()
+    self:save()
+    self:scheduleNext()
+end
+
+function OrbitLoop:timesText()
+    local parts = {}
+    for _i, t in ipairs(sortedTimes(self:schedule().times)) do table.insert(parts, fmtTime(t.h, t.m)) end
+    return table.concat(parts, ", ")
+end
+
+function OrbitLoop:daysText()
+    local set = {}
+    for _i, d in ipairs(self:schedule().days) do set[d] = true end
+    local n = 0
+    for _d in pairs(set) do n = n + 1 end
+    if n == 7 then return _("every day") end
+    if n == 5 and not set[1] and not set[7] then return _("weekdays") end
+    if n == 2 and set[1] and set[7] then return _("weekends") end
+    local names = {}
+    for d = 1, 7 do if set[d] then table.insert(names, n == 1 and WEEKDAYS_LONG[d] or WEEKDAYS[d]) end end
+    return table.concat(names, ", ")
+end
+
+function OrbitLoop:mdayText()
+    local sch = self:schedule()
+    if sch.mday == "last" then return _("last day") end
+    return ordinal(sch.mday)
+end
+
+-- One line, e.g. "daily at 9:00 PM" or "Sun, Wed at 8:00, 21:00".
+function OrbitLoop:scheduleSummary()
+    local sch = self:schedule()
+    local mode = scheduleMode(sch.mode)
+    if sch.mode == "off" then return _("off") end
+    if mode[3] then return mode[2]:lower() end
+    if sch.mode == "daily" then return T(_("daily at %1"), self:timesText()) end
+    if sch.mode == "weekly" then return T(_("%1 at %2"), self:daysText(), self:timesText()) end
+    return T(_("monthly on the %1 at %2"), self:mdayText(), self:timesText())
+end
+
+function OrbitLoop:nextRunText()
+    local next_at = self:nextRunTime()
+    if not next_at then return _("Scheduled loops are off.") end
+    local now = os.time()
+    local when
+    if next_at <= now + 60 then
+        when = _("as soon as Wi-Fi is on")
+    else
+        local t = os.date("*t", next_at)
+        local today = os.date("*t", now)
+        local tomorrow = os.date("*t", now + 86400)
+        local day
+        if t.year == today.year and t.yday == today.yday then day = _("today")
+        elseif t.year == tomorrow.year and t.yday == tomorrow.yday then day = _("tomorrow")
+        else day = WEEKDAYS[t.wday] .. " " .. os.date("%b", next_at) .. " " .. t.day end
+        when = day .. ", " .. fmtTime(t.hour, t.min)
+    end
+    return T(_("Next loop: %1"), when)
+end
+
+----------------------------------------------------------------------------------------------
 -- Automatic loops
 ----------------------------------------------------------------------------------------------
 
@@ -430,7 +639,7 @@ function OrbitLoop:autoLoop(reason)
     local now = os.time()
     local last = self.s.last_sync or 0
     if reason == "schedule" then
-        if not self.s.sync_interval or now - last < self.s.sync_interval then return false end
+        if not self:scheduleDue(now) then return false end
     elseif reason ~= "start" and now - last < EVENT_GAP then
         return false
     end
@@ -446,16 +655,16 @@ function OrbitLoop:scheduleNext()
         UIManager:unschedule(OrbitLoop._timer)
         OrbitLoop._timer = nil
     end
-    local interval = self.s.sync_interval
-    if not interval then return end
-    local wait = (self.s.last_sync or 0) + interval - os.time()
+    local next_at = self:nextRunTime()
+    if not next_at then return end
+    local wait = next_at - os.time()
     if wait < 60 then wait = 60 end
     OrbitLoop._timer = function()
         OrbitLoop._timer = nil
         local inst = OrbitLoop._instance or self
         if not inst:autoLoop("schedule") and not inst.syncing then
-            -- due but offline (or busy): look again soon instead of waiting a whole interval
-            if inst.s.sync_interval and os.time() - (inst.s.last_sync or 0) >= inst.s.sync_interval then
+            -- due but offline (or busy): look again soon instead of waiting for the next slot
+            if inst:scheduleDue() then
                 OrbitLoop._timer = function() OrbitLoop._timer = nil; inst:scheduleNext() end
                 UIManager:scheduleIn(OFFLINE_RETRY, OrbitLoop._timer)
                 return
@@ -470,14 +679,14 @@ function OrbitLoop:onResume()
     -- Timers don't run while the device sleeps, so catch up on a missed scheduled loop too.
     UIManager:scheduleIn(10, function()
         if self.s.sync_on_wake and self:autoLoop("wake") then return end
-        if self.s.sync_interval then self:autoLoop("schedule") end
+        if self:scheduleOn() then self:autoLoop("schedule") end
     end)
 end
 
 function OrbitLoop:onNetworkConnected()
     UIManager:scheduleIn(5, function()
         if self.s.sync_on_wifi and self:autoLoop("wifi") then return end
-        if self.s.sync_interval then self:autoLoop("schedule") end
+        if self:scheduleOn() then self:autoLoop("schedule") end
     end)
 end
 
@@ -494,13 +703,6 @@ function OrbitLoop:lastLoopText()
     if ago < 3600 then return T(_("%1 min ago"), math.floor(ago / 60)) end
     if ago < 48 * 3600 then return T(_("%1 h ago"), math.floor(ago / 3600)) end
     return T(_("%1 days ago"), math.floor(ago / 86400))
-end
-
-function OrbitLoop:intervalText()
-    for _i, it in ipairs(INTERVALS) do
-        if it[1] == self.s.sync_interval then return it[2] end
-    end
-    return _("Off")
 end
 
 function OrbitLoop:save()
@@ -1655,50 +1857,249 @@ function OrbitLoop:chooseFromServer(section, title, extra_buttons, on_pick)
     end)
 end
 
-function OrbitLoop:autoMenu()
-    local items = {
-        {
-            text_func = function() return T(_("Last loop: %1"), self:lastLoopText()) end,
-            enabled_func = function() return false end,
-            separator = true,
-        },
-        {
-            text = _("When KOReader starts"),
-            checked_func = function() return self.s.sync_on_start == true end,
-            callback = function() self.s.sync_on_start = not self.s.sync_on_start or nil; self:save() end,
-        },
-        {
-            text = _("When the device wakes up"),
-            checked_func = function() return self.s.sync_on_wake == true end,
-            callback = function() self.s.sync_on_wake = not self.s.sync_on_wake or nil; self:save() end,
-        },
-        {
-            text = _("When Wi-Fi connects"),
-            checked_func = function() return self.s.sync_on_wifi == true end,
-            callback = function() self.s.sync_on_wifi = not self.s.sync_on_wifi or nil; self:save() end,
-            separator = true,
-        },
-        {
-            text = _("On a schedule: off"),
-            radio = true,
-            checked_func = function() return self.s.sync_interval == nil end,
-            callback = function() self.s.sync_interval = nil; self:save(); self:scheduleNext() end,
-        },
-    }
-    for _i, it in ipairs(INTERVALS) do
-        local secs, label = it[1], it[2]
+local function note(text)
+    return { text = text, enabled_func = function() return false end }
+end
+
+function OrbitLoop:pickTime(h, m, title, on_set)
+    local ok, DateTimeWidget = pcall(require, "ui/widget/datetimewidget")
+    if not ok then return end
+    UIManager:show(DateTimeWidget:new{
+        hour = h, min = m,
+        ok_text = _("Set time"),
+        title_text = title,
+        callback = function(t) on_set(t.hour, t.min) end,
+    })
+end
+
+function OrbitLoop:timesMenu(parent, items)
+    items = items or {}
+    for i = #items, 1, -1 do items[i] = nil end
+    local function redraw(tm)
+        self:timesMenu(parent, items)
+        if tm and tm.updateItems then tm:updateItems() end
+        if parent then self:whenMenu(parent) end
+    end
+    local sch = self:schedule()
+    for _i, t in ipairs(sortedTimes(sch.times)) do
+        local h, m = t.h, t.m
         table.insert(items, {
-            text = label,
-            radio = true,
-            checked_func = function() return self.s.sync_interval == secs end,
-            callback = function() self.s.sync_interval = secs; self:save(); self:scheduleNext() end,
+            text = fmtTime(h, m),
+            keep_menu_open = true,
+            callback = function(tm)
+                self:pickTime(h, m, _("Change loop time"), function(nh, nm)
+                    for _j, x in ipairs(sch.times) do
+                        if x.h == h and x.m == m then x.h, x.m = nh, nm; break end
+                    end
+                    self:scheduleChanged()
+                    redraw(tm)
+                end)
+            end,
+            hold_callback = function(tm)
+                if #sch.times <= 1 then
+                    UIManager:show(InfoMessage:new{ text = _("Keep at least one time. Set How often to Off to stop scheduled loops."), timeout = 4 })
+                    return
+                end
+                for j, x in ipairs(sch.times) do
+                    if x.h == h and x.m == m then table.remove(sch.times, j); break end
+                end
+                self:scheduleChanged()
+                redraw(tm)
+            end,
         })
     end
     items[#items].separator = true
     table.insert(items, {
-        text = _("Automatic loops only run when Wi-Fi is already on. They never ask questions: books waiting to go to BookOrbit are listed, and go up the next time you tap Loop now (or right away if \"Ask before uploading\" is off)."),
+        text = _("+ Add a time"),
+        keep_menu_open = true,
+        callback = function(tm)
+            self:pickTime(12, 0, _("Add a loop time"), function(nh, nm)
+                for _j, x in ipairs(sch.times) do
+                    if x.h == nh and x.m == nm then return end
+                end
+                table.insert(sch.times, { h = nh, m = nm })
+                self:scheduleChanged()
+                redraw(tm)
+            end)
+        end,
+    })
+    table.insert(items, note(_("Tap a time to change it. Hold a time to remove it.")))
+    return items
+end
+
+function OrbitLoop:daysMenu(parent)
+    local sch = self:schedule()
+    local items = {}
+    local function setDays(list, tm)
+        sch.days = list
+        self:scheduleChanged()
+        if tm and tm.updateItems then tm:updateItems() end
+        if parent then self:whenMenu(parent) end
+    end
+    local function has(d)
+        for _i, x in ipairs(sch.days) do if x == d then return true end end
+        return false
+    end
+    for _i, preset in ipairs({
+        { _("Every day"), { 1, 2, 3, 4, 5, 6, 7 } },
+        { _("Weekdays"), { 2, 3, 4, 5, 6 } },
+        { _("Weekends"), { 1, 7 } },
+    }) do
+        table.insert(items, {
+            text = preset[1],
+            keep_menu_open = true,
+            callback = function(tm)
+                local copy = {}
+                for _j, d in ipairs(preset[2]) do table.insert(copy, d) end
+                setDays(copy, tm)
+            end,
+        })
+    end
+    items[#items].separator = true
+    for d = 1, 7 do
+        table.insert(items, {
+            text = WEEKDAYS_LONG[d],
+            keep_menu_open = true,
+            checked_func = function() return has(d) end,
+            callback = function(tm)
+                local list = {}
+                for _j, x in ipairs(sch.days) do if x ~= d then table.insert(list, x) end end
+                if not has(d) then table.insert(list, d) end
+                if #list == 0 then return end -- keep at least one day
+                table.sort(list)
+                setDays(list, tm)
+            end,
+        })
+    end
+    return items
+end
+
+function OrbitLoop:mdayMenu(parent)
+    local sch = self:schedule()
+    local items = {}
+    local function choose(v)
+        return function()
+            sch.mday = v
+            self:scheduleChanged()
+            if parent then self:whenMenu(parent) end
+        end
+    end
+    for n = 1, 28 do
+        table.insert(items, {
+            text = ordinal(n),
+            radio = true,
+            checked_func = function() return sch.mday == n end,
+            callback = choose(n),
+        })
+    end
+    table.insert(items, {
+        text = _("Last day of the month"),
+        radio = true,
+        checked_func = function() return sch.mday == "last" end,
+        callback = choose("last"),
+    })
+    return items
+end
+
+function OrbitLoop:whenMenu(items)
+    items = items or {}
+    for i = #items, 1, -1 do items[i] = nil end
+    local sch = self:schedule()
+    local function event(key, label)
+        return {
+            text = label,
+            checked_func = function() return self.s[key] == true end,
+            callback = function() self.s[key] = not self.s[key] or nil; self:save() end,
+        }
+    end
+    table.insert(items, note(_("Also loop when:")))
+    table.insert(items, event("sync_on_start", _("KOReader starts")))
+    table.insert(items, event("sync_on_wake", _("The device wakes up")))
+    local wifi = event("sync_on_wifi", _("Wi-Fi connects"))
+    wifi.separator = true
+    table.insert(items, wifi)
+
+    local how = {}
+    for _i, m in ipairs(SCHEDULE_MODES) do
+        local key = m[1]
+        table.insert(how, {
+            text = m[2],
+            radio = true,
+            checked_func = function() return sch.mode == key end,
+            callback = function()
+                sch.mode = key
+                self:scheduleChanged()
+                self:whenMenu(items)
+            end,
+        })
+    end
+    table.insert(items, {
+        text_func = function() return T(_("How often: %1"), scheduleMode(sch.mode)[2]) end,
+        sub_item_table = how,
+    })
+    if isTimedMode(sch.mode) then
+        table.insert(items, {
+            text_func = function() return T(_("Times: %1"), self:timesText()) end,
+            sub_item_table_func = function() return self:timesMenu(items) end,
+        })
+    end
+    if sch.mode == "weekly" then
+        table.insert(items, {
+            text_func = function() return T(_("Days: %1"), self:daysText()) end,
+            sub_item_table_func = function() return self:daysMenu(items) end,
+        })
+    end
+    if sch.mode == "monthly" then
+        table.insert(items, {
+            text_func = function() return T(_("Day of month: %1"), self:mdayText()) end,
+            sub_item_table_func = function() return self:mdayMenu(items) end,
+        })
+    end
+    items[#items].separator = true
+    table.insert(items, {
+        text_func = function() return self:nextRunText() end,
         enabled_func = function() return false end,
     })
+    table.insert(items, {
+        text_func = function() return T(_("Last loop: %1"), self:lastLoopText()) end,
+        enabled_func = function() return false end,
+        separator = true,
+    })
+    table.insert(items, note(_("Automatic loops run in the background and only when Wi-Fi is on. A sleeping device can't wake itself, so a missed loop runs once when it wakes or Wi-Fi comes back.")))
+    return items
+end
+
+local UNFINISHED = {
+    { "off", _("Off") },
+    { "in", _("Into KOReader") },
+    { "out", _("Into BookOrbit") },
+    { "both", _("Both") },
+}
+
+function OrbitLoop:unfinishedKey()
+    if self.s.unfinished_in and self.s.unfinished_out then return "both" end
+    if self.s.unfinished_in then return "in" end
+    if self.s.unfinished_out then return "out" end
+    return "off"
+end
+
+function OrbitLoop:unfinishedMenu()
+    local items = {}
+    for _i, u in ipairs(UNFINISHED) do
+        local key = u[1]
+        table.insert(items, {
+            text = u[2],
+            radio = true,
+            checked_func = function() return self:unfinishedKey() == key end,
+            callback = function()
+                self.s.unfinished_in = (key == "in" or key == "both") or nil
+                self.s.unfinished_out = (key == "out" or key == "both") or nil
+                self:save()
+            end,
+        })
+    end
+    items[#items].separator = true
+    table.insert(items, note(_("Into KOReader: only books marked unread or reading in BookOrbit come over. Into BookOrbit: books you've finished in KOReader stay here. Books already on both sides aren't touched.")))
     return items
 end
 
@@ -1721,185 +2122,232 @@ function OrbitLoop:matchMenu()
     return items
 end
 
+function OrbitLoop:whatMenu()
+    return {
+        {
+            text_func = function()
+                if self.s.download_whole_library then return _("Into KOReader from: whole library") end
+                return T(_("Into KOReader from: %1"), self.s.download_collection_name or _("off"))
+            end,
+            keep_menu_open = true,
+            callback = function(tm)
+                self:chooseFromServer("collections", _("Which BookOrbit collection should loop into KOReader?"), {
+                    { text = _("Off (don't download)"), callback = function()
+                        self.s.download_collection_id, self.s.download_collection_name = nil, nil
+                        self.s.download_whole_library = nil; self:save()
+                        if tm then tm:updateItems() end
+                    end },
+                    { text = _("Whole library (uses a lot of data)"), callback = function()
+                        self.s.download_collection_id, self.s.download_collection_name = nil, nil
+                        self.s.download_whole_library = true; self:save()
+                        if tm then tm:updateItems() end
+                    end },
+                }, function(id, name)
+                    self.s.download_collection_id, self.s.download_collection_name = id, name
+                    self.s.download_whole_library = nil
+                    self:save()
+                    if tm then tm:updateItems() end
+                end)
+            end,
+        },
+        {
+            text_func = function()
+                return T(_("Into BookOrbit library: %1"), self.s.upload_library_name or _("not chosen"))
+            end,
+            keep_menu_open = true,
+            callback = function(tm)
+                self:chooseFromServer("libraries", _("Which BookOrbit library should new KOReader books go into?"), {
+                    { text = _("Don't upload"), callback = function()
+                        self.s.upload_library_id, self.s.upload_library_name = nil, nil; self:save()
+                        if tm then tm:updateItems() end
+                    end },
+                }, function(id, name)
+                    self.s.upload_library_id, self.s.upload_library_name = id, name
+                    self:save()
+                    if tm then tm:updateItems() end
+                end)
+            end,
+            separator = true,
+        },
+        {
+            text_func = function()
+                local key = self:unfinishedKey()
+                for _i, u in ipairs(UNFINISHED) do if u[1] == key then return T(_("Only unfinished books: %1"), u[2]) end end
+            end,
+            sub_item_table_func = function() return self:unfinishedMenu() end,
+        },
+        {
+            text_func = function() return T(_("Same book on both sides: %1"), self:matchModeText()) end,
+            sub_item_table_func = function() return self:matchMenu() end,
+        },
+        {
+            text_func = function() return T(_("File types: %1"), table.concat(self.s.formats, ", ")) end,
+            keep_menu_open = true,
+            callback = function(tm)
+                self:showTextSetting(_("File types to sync"), _("e.g. epub, pdf"), table.concat(self.s.formats, ", "), function(v)
+                    local list = {}
+                    for f in tostring(v):gmatch("[%w]+") do table.insert(list, f:lower()) end
+                    if #list > 0 then self.s.formats = list; self:save() end
+                    if tm then tm:updateItems() end
+                end)
+            end,
+        },
+        {
+            text_func = function() return T(_("Ask before uploading: %1"), self.s.ask_before_upload and _("Yes") or _("No")) end,
+            sub_item_table = {
+                {
+                    text = _("Yes"),
+                    radio = true,
+                    checked_func = function() return self.s.ask_before_upload == true end,
+                    callback = function() self.s.ask_before_upload = true; self:save() end,
+                },
+                {
+                    text = _("No"),
+                    radio = true,
+                    checked_func = function() return not self.s.ask_before_upload end,
+                    callback = function() self.s.ask_before_upload = false; self:save() end,
+                },
+                note(_("With Yes, Loop now shows the list before anything goes up, and automatic loops leave new books waiting for you.")),
+            },
+        },
+    }
+end
+
+function OrbitLoop:foldersMenu()
+    return {
+        {
+            text_func = function()
+                return T(_("KOReader library folders: %1"), table.concat(self:scanDirs(), ", "))
+            end,
+            keep_menu_open = true,
+            callback = function(tm)
+                self:showTextSetting(_("KOReader library folders"), _("One folder per line"),
+                    table.concat(self:scanDirs(), "\n"), function(v)
+                        local dirs = {}
+                        for raw in tostring(v):gmatch("[^\r\n,]+") do
+                            local line = trim(raw)
+                            if line ~= "" then table.insert(dirs, (line:gsub("/+$", ""))) end
+                        end
+                        self.s.scan_dirs = #dirs > 0 and dirs or nil
+                        self:save()
+                        if tm then tm:updateItems() end
+                    end, _("Your KOReader library: books in these folders (and subfolders) go to BookOrbit if it doesn't have them."))
+            end,
+        },
+        {
+            text_func = function() return T(_("Save downloads in: %1"), self:downloadDir()) end,
+            keep_menu_open = true,
+            callback = function(tm)
+                self:showTextSetting(_("Download folder"), _("Folder path"), self:downloadDir(), function(v)
+                    v = trim(v):gsub("/+$", "")
+                    self.s.download_dir = v ~= "" and v or nil
+                    self:save()
+                    if tm then tm:updateItems() end
+                end)
+            end,
+        },
+    }
+end
+
+function OrbitLoop:accountMenu()
+    return {
+        {
+            text_func = function()
+                local api_base, _u, _k, which = self:credentials()
+                if not api_base then return _("Server & login: not set") end
+                return which == "official" and T(_("Server & login: using BookOrbit plugin (%1)"), originOf(api_base))
+                    or T(_("Server & login: %1"), originOf(api_base))
+            end,
+            keep_menu_open = true,
+            callback = function() self:showLoginDialog() end,
+        },
+        {
+            text_func = function()
+                return (self.s.api_key and self.s.api_key ~= "") and _("API key for uploads: set") or _("API key for uploads: not set")
+            end,
+            keep_menu_open = true,
+            callback = function(tm)
+                self:showTextSetting(_("BookOrbit API key"), _("Paste your API key"), self.s.api_key, function(v)
+                    self.s.api_key = trim(v)
+                    self:save()
+                    if tm then tm:updateItems() end
+                end, _("Create one in BookOrbit: Settings → Account → API keys. Give it write access."))
+            end,
+        },
+        {
+            text = _("Load key from a file"),
+            keep_menu_open = true,
+            callback = function(tm)
+                if self:importKeyFile(false) then
+                    if tm then tm:updateItems() end
+                else
+                    UIManager:show(InfoMessage:new{
+                        text = _("No key file found yet.\n\nMake a text file called orbitloop-key.txt with your API key on the first line and put it in the koreader folder or the Download folder on this device. You can copy it over USB, BooxDrop, or download it in the browser.\n\nOrbitLoop picks it up here, when KOReader starts, and before each loop, then deletes it.\n\nYou can add your login too, one per line:\nserver = https://your-server\nusername = you\npassword = your password"),
+                    })
+                end
+            end,
+        },
+    }
+end
+
+function OrbitLoop:cleanupMenu()
+    return {
+        {
+            text = _("Remove duplicate copies"),
+            keep_menu_open = true,
+            callback = function() self:showDuplicateCleanup() end,
+        },
+        {
+            text = _("Forget upload history"),
+            keep_menu_open = true,
+            callback = function()
+                self.s.uploaded = {}
+                self.s.server_has = {}
+                self.s.title_miss = {}
+                self:save()
+                UIManager:show(InfoMessage:new{ text = _("Done. Books you delete from BookOrbit can go back up on the next loop."), timeout = 3 })
+            end,
+        },
+    }
+end
+
 function OrbitLoop:addToMainMenu(menu_items)
     menu_items.orbitloop = {
         text = _("OrbitLoop"),
         sorting_hint = "tools",
         sub_item_table = {
             {
-                text = _("Loop now"),
+                text_func = function() return T(_("Loop now (last: %1)"), self:lastLoopText()) end,
                 callback = function() self:syncNow(false) end,
                 separator = true,
             },
             {
-                text_func = function()
-                    local api_base, _u, _k, which = self:credentials()
-                    if not api_base then return _("Server & login: not set") end
-                    return which == "official" and T(_("Server & login: using BookOrbit plugin (%1)"), originOf(api_base))
-                        or T(_("Server & login: %1"), originOf(api_base))
-                end,
-                keep_menu_open = true,
-                callback = function() self:showLoginDialog() end,
+                text = _("What to loop"),
+                sub_item_table_func = function() return self:whatMenu() end,
             },
-            {
-                text_func = function()
-                    return (self.s.api_key and self.s.api_key ~= "") and _("API key for uploads: set") or _("API key for uploads: not set")
-                end,
-                keep_menu_open = true,
-                callback = function()
-                    self:showTextSetting(_("BookOrbit API key"), _("Paste your API key"), self.s.api_key, function(v)
-                        self.s.api_key = trim(v)
-                        self:save()
-                    end, _("Create one in BookOrbit: Settings → Account → API keys. Give it write access."))
-                end,
-            },
-            {
-                text = _("Load key from a file"),
-                keep_menu_open = true,
-                callback = function()
-                    if not self:importKeyFile(false) then
-                        UIManager:show(InfoMessage:new{
-                            text = _("No key file found yet.\n\nMake a text file called orbitloop-key.txt with your API key on the first line and put it in the koreader folder or the Download folder on this device. You can copy it over USB, BooxDrop, or download it in the browser.\n\nOrbitLoop picks it up here, when KOReader starts, and before each loop, then deletes it.\n\nYou can add your login too, one per line:\nserver = https://your-server\nusername = you\npassword = your password"),
-                        })
-                    end
-                end,
-            },
-            {
-                text_func = function()
-                    return T(_("Into BookOrbit library: %1"), self.s.upload_library_name or _("not chosen"))
-                end,
-                keep_menu_open = true,
-                callback = function()
-                    self:chooseFromServer("libraries", _("Which BookOrbit library should new KOReader books go into?"), {
-                        { text = _("Don't upload"), callback = function()
-                            self.s.upload_library_id, self.s.upload_library_name = nil, nil; self:save()
-                        end },
-                    }, function(id, name)
-                        self.s.upload_library_id, self.s.upload_library_name = id, name
-                        self:save()
-                    end)
-                end,
-            },
-            {
-                text_func = function()
-                    if self.s.download_whole_library then return _("Into KOReader from: whole library") end
-                    return T(_("Into KOReader from: %1"), self.s.download_collection_name or _("off"))
-                end,
-                keep_menu_open = true,
-                callback = function()
-                    self:chooseFromServer("collections", _("Which BookOrbit collection should loop into KOReader?"), {
-                        { text = _("Off (don't download)"), callback = function()
-                            self.s.download_collection_id, self.s.download_collection_name = nil, nil
-                            self.s.download_whole_library = nil; self:save()
-                        end },
-                        { text = _("Whole library (uses a lot of data)"), callback = function()
-                            self.s.download_collection_id, self.s.download_collection_name = nil, nil
-                            self.s.download_whole_library = true; self:save()
-                        end },
-                    }, function(id, name)
-                        self.s.download_collection_id, self.s.download_collection_name = id, name
-                        self.s.download_whole_library = nil
-                        self:save()
-                    end)
-                end,
-                separator = true,
-            },
-            {
-                text_func = function()
-                    return T(_("KOReader library folders: %1"), table.concat(self:scanDirs(), ", "))
-                end,
-                keep_menu_open = true,
-                callback = function()
-                    self:showTextSetting(_("KOReader library folders"), _("One folder per line"),
-                        table.concat(self:scanDirs(), "\n"), function(v)
-                            local dirs = {}
-                            for raw in tostring(v):gmatch("[^\r\n,]+") do
-                                local line = trim(raw)
-                                if line ~= "" then table.insert(dirs, (line:gsub("/+$", ""))) end
-                            end
-                            self.s.scan_dirs = #dirs > 0 and dirs or nil
-                            self:save()
-                        end, _("Your KOReader library: books in these folders (and subfolders) go to BookOrbit if it doesn't have them."))
-                end,
-            },
-            {
-                text_func = function() return T(_("Save downloads in: %1"), self:downloadDir()) end,
-                keep_menu_open = true,
-                callback = function()
-                    self:showTextSetting(_("Download folder"), _("Folder path"), self:downloadDir(), function(v)
-                        v = trim(v):gsub("/+$", "")
-                        self.s.download_dir = v ~= "" and v or nil
-                        self:save()
-                    end)
-                end,
-            },
-            {
-                text_func = function() return T(_("File types: %1"), table.concat(self.s.formats, ", ")) end,
-                keep_menu_open = true,
-                callback = function()
-                    self:showTextSetting(_("File types to sync"), _("e.g. epub, pdf"), table.concat(self.s.formats, ", "), function(v)
-                        local list = {}
-                        for f in tostring(v):gmatch("[%w]+") do table.insert(list, f:lower()) end
-                        if #list > 0 then self.s.formats = list; self:save() end
-                    end)
-                end,
-                separator = true,
-            },
-            {
-                text = _("Only unfinished books"),
-                sub_item_table = {
-                    {
-                        text = _("Into KOReader"),
-                        checked_func = function() return self.s.unfinished_in == true end,
-                        callback = function() self.s.unfinished_in = not self.s.unfinished_in or nil; self:save() end,
-                    },
-                    {
-                        text = _("Into BookOrbit"),
-                        checked_func = function() return self.s.unfinished_out == true end,
-                        callback = function() self.s.unfinished_out = not self.s.unfinished_out or nil; self:save() end,
-                    },
-                    {
-                        text = _("Into KOReader: only books marked unread or reading in BookOrbit come over. Into BookOrbit: books you've finished in KOReader stay here. Books already on both sides aren't touched."),
-                        enabled_func = function() return false end,
-                    },
-                },
-            },
-            {
-                text = _("Ask before uploading"),
-                checked_func = function() return self.s.ask_before_upload end,
-                callback = function() self.s.ask_before_upload = not self.s.ask_before_upload; self:save() end,
-            },
-
             {
                 text_func = function()
                     local on = {}
-                    if self.s.sync_on_start then table.insert(on, _("start")) end
-                    if self.s.sync_on_wake then table.insert(on, _("wake")) end
-                    if self.s.sync_on_wifi then table.insert(on, _("Wi-Fi")) end
-                    if self.s.sync_interval then table.insert(on, self:intervalText():lower()) end
-                    return T(_("Automatic loop: %1"), #on > 0 and table.concat(on, ", ") or _("off"))
+                    if self:scheduleOn() then table.insert(on, self:scheduleSummary()) end
+                    if self.s.sync_on_start then table.insert(on, _("on start")) end
+                    if self.s.sync_on_wake then table.insert(on, _("on wake")) end
+                    if self.s.sync_on_wifi then table.insert(on, _("on Wi-Fi")) end
+                    return T(_("When to loop: %1"), #on > 0 and table.concat(on, "; ") or _("only when you tap Loop now"))
                 end,
-                sub_item_table_func = function() return self:autoMenu() end,
+                sub_item_table_func = function() return self:whenMenu() end,
+                separator = true,
             },
             {
-                text_func = function() return T(_("When the same book is on both sides: %1"), self:matchModeText()) end,
-                sub_item_table_func = function() return self:matchMenu() end,
+                text = _("Folders"),
+                sub_item_table_func = function() return self:foldersMenu() end,
             },
             {
-                text = _("Remove duplicate copies"),
-                keep_menu_open = true,
-                callback = function() self:showDuplicateCleanup() end,
+                text = _("Account"),
+                sub_item_table_func = function() return self:accountMenu() end,
             },
             {
-                text = _("Forget upload history"),
-                keep_menu_open = true,
-                callback = function()
-                    self.s.uploaded = {}
-                    self.s.server_has = {}
-                    self.s.title_miss = {}
-                    self:save()
-                    UIManager:show(InfoMessage:new{ text = _("Done. Books you delete from BookOrbit can go back up on the next loop."), timeout = 3 })
-                end,
+                text = _("Clean-up"),
+                sub_item_table_func = function() return self:cleanupMenu() end,
             },
         },
     }
